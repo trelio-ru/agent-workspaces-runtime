@@ -1044,7 +1044,8 @@ export const confirmManualCodexBrowser = async (origin, { companySlug, folderPat
     if (receipt?.verified !== true) throw wizardError("CODEX_CONNECTION_REGISTRATION_UNCONFIRMED");
     const recheck = async () => {
       await verifyAccount();
-      await verifyWizardFolderReadiness(folder.folderPath, context.company, checks);
+      const instructionReview = await verifyWizardFolderReadiness(folder.folderPath, context.company, checks);
+      return instructionReview ? { instructionReview } : {};
     };
     await recheck();
     try {
@@ -1052,15 +1053,15 @@ export const confirmManualCodexBrowser = async (origin, { companySlug, folderPat
       const result = await (dependencies.confirmBrowser ?? confirmDesktopBrowser)(origin,
         { ...connection, provider: "codex", reuseBrowser: !previousChallengeError },
         { ...dependencies, bridge: { ...bridge, loadToken: async () => token } });
-      await recheck();
-      return result;
+      // Reuse the final scope check, including for a previously bound root.
+      // A pending review does not imply permission to edit local instructions.
+      return { ...result, ...await recheck() };
     } catch (error) {
       if (error?.code !== "DESKTOP_BROWSER_CONFIRMATION_UNCONFIRMED") throw error;
       // An expired/cancelled browser challenge can leave a registered folder.
       // Report that partial result only after revalidating access and the root.
       // Retrying this entry point reads the same registration before any PUT.
-      await recheck();
-      return { connected: false, folderRegistered: true, code: error.code };
+      return { connected: false, folderRegistered: true, code: error.code, ...await recheck() };
     }
   } finally {
     wizardBusy().delete(busyKey);
@@ -1166,14 +1167,22 @@ export const checkCodexConnectionPresentation = async (origin, checkId, {
     folderSelected: cap.state.selection != null,
     folderRegistered,
     browserConfirmed: folderRegistered && cap.state.browserConfirmed === true,
+    ...verifiedFolderReview(cap),
   };
 };
+
+// Only the path-free diagnostic summary belongs to the model. Keep it on the
+// live capability, outside the saved draft and App settings. A changed folder
+// or revoked grant clears readiness, so the previous review cannot follow it.
+const verifiedFolderReview = cap => cap.state.stage === "ready" && cap.instructionReview
+  ? { instructionReview: cap.instructionReview } : {};
 
 const wizardResult = (capabilityToken, capability, state, mount = false) => ({
   content: [{ type: "text", text: state.stage === "ready"
     ? "Codex connection verified: the selected folder was registered in Fippo and read back."
     : mount ? wizardPreparedText : "Codex folder setup is awaiting confirmation." }],
   structuredContent: { stage: state.stage, verified: state.stage === "ready",
+    ...verifiedFolderReview(capability),
     ...(mount && capability.presentation ? {
       presentationCheck: { server: "trelio-remote-skills", tool: CODEX_CONNECTION_PRESENTATION,
         arguments: { checkId: capability.presentation.id } },
@@ -1369,9 +1378,11 @@ const verifyWizardFolderReadiness = async (folderPath, company, { filesystem, on
     if (result.refresh?.changes.some(change => change.path === ".gitignore")) {
       throw wizardError("TRELIO_FOLDER_ONBOARDING_IGNORE_FAILED");
     }
+    return result.instructionReview;
   };
+  let instructionReview;
   try {
-    await verify();
+    instructionReview = await verify();
   } catch (error) {
     if (error?.code !== "TRELIO_FOLDER_ONBOARDING_IGNORE_FAILED") throw error;
 
@@ -1387,9 +1398,10 @@ const verifyWizardFolderReadiness = async (folderPath, company, { filesystem, on
     }
     signal?.throwIfAborted();
     if (plan.apply) await folderModule.applyTrelioFolderOnboarding(plan.apply.arguments.parameters, { filesystem });
-    await verify();
+    instructionReview = await verify();
   }
   signal?.throwIfAborted();
+  return instructionReview;
 };
 
 export const handleCodexConnectionAction = async (origin, input, dependencies = {}) => {
@@ -1584,7 +1596,7 @@ const runCodexSetupStep = async (origin, cap, input, dependencies) => {
       if (wizardBindingKey(origin, finalContext.token, finalContext.context) !== cap.busyKey) {
         throw wizardError("CODEX_CONNECTION_SCOPE_CHANGED");
       }
-      await verifyWizardFolderReadiness(folder.folderPath, cap.company, {
+      cap.instructionReview = await verifyWizardFolderReadiness(folder.folderPath, cap.company, {
         filesystem, onboarding: folderModule, signal: dependencies.signal,
       });
       cap.state.stage = "ready";
@@ -1611,7 +1623,7 @@ const runCodexSetupStep = async (origin, cap, input, dependencies) => {
       if (wizardBindingKey(origin, finalContext.token, finalContext.context) !== cap.busyKey) {
         throw wizardError("CODEX_CONNECTION_SCOPE_CHANGED");
       }
-      await verifyWizardFolderReadiness(cap.state.folderPath, cap.company, {
+      cap.instructionReview = await verifyWizardFolderReadiness(cap.state.folderPath, cap.company, {
         filesystem, onboarding: dependencies.onboarding, signal: dependencies.signal,
       });
       if (confirmationError) {
@@ -1634,6 +1646,7 @@ const runCodexSetupStep = async (origin, cap, input, dependencies) => {
         ? `Codex подключён, но привязка браузера не завершена (${code}).`
         : `Codex connection not verified (${code}).`) }],
       structuredContent: { stage: cap.state.stage, verified: cap.state.stage === "ready", code,
+        ...verifiedFolderReview(cap),
         ...(gitBlocker ? { details: gitBlocker.details } : {}),
         ...(["missing", "invalid", "expired", "replayed"].includes(error?.reason ?? error?.payload?.reason)
           ? { reason: error?.reason ?? error?.payload?.reason } : {}) },
@@ -1718,6 +1731,7 @@ export async function setupCodexProject(origin, input, dependencies = {}) {
     stage: !verified ? "folder" : !projectVerified ? "project_pending"
       : !browserConfirmed ? "browser_pending" : chrome ? "chrome_pending" : "ready",
     folderRegistered: verified, projectVerified, browserConfirmed, chromeStatus,
+    ...verifiedFolderReview(cap),
     ...(verified && !projectVerified && {
       projectNext: "Verify the selected folder in Codex. Retry with folder=saved if it is missing. Keep the existing registration.",
     }),

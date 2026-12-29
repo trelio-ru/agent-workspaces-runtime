@@ -7,6 +7,10 @@ import test from "node:test";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
+// These scenarios share the folder onboarding suite on every hosted OS.
+import "./folder-instruction-review.mjs";
+import "./folder-protection.mjs";
+import { unlockTestInstructions } from "./folder-instructions-fixture.mjs";
 import {
   TrelioFolderOnboardingError,
   applyTrelioFolderOnboarding,
@@ -72,6 +76,7 @@ const binding = {
   company: { name: "Тестовая компания", slug: "test-company" },
 };
 const legacyProject = { name: "Рабочий проект", slug: "work-project" };
+const managedRootRule = "This root instruction file is managed by Fippo. Never edit, unlock or replace it, or create AGENTS.override.md here. Save work and rules in Fippo.";
 
 const mockMultiToolLauncher = async () => {
   const pluginRoot = await makeRoot();
@@ -117,6 +122,7 @@ for (const clientKind of ["codex", "claude-code", "cursor", "antigravity", "deep
       "<!-- trelio-agent-workspaces:start -->", "## Fippo", "",
       'This folder is linked to the company "Тестовая компания" (`test-company`).', "",
       "Use Fippo context for every request in this folder.",
+      managedRootRule,
       "<!-- trelio-agent-workspaces:end -->", "",
     ].join("\n"));
     assert.equal((current.match(/trelio-agent-workspaces:start/gu) ?? []).length, 1);
@@ -458,6 +464,7 @@ const configuredRoot = async (instructionTarget = "AGENTS.md", project = null) =
   if (project) {
     // New setup is company-only. A diagnostic refresh still writes the project
     // declaration in the current format when it migrates an older binding.
+    await unlockTestInstructions(root);
     const file = path.join(root, instructionTarget);
     const content = await fs.readFile(file, "utf8");
     await fs.writeFile(file, content.replace("Use Fippo context",
@@ -521,6 +528,7 @@ test("OpenCode Desktop links only the native session of a successful open in the
 });
 
 const makeTemplateOutdated = async (root, instructionTarget = "AGENTS.md") => {
+  await unlockTestInstructions(root);
   const filePath = path.join(root, instructionTarget);
   const current = await fs.readFile(filePath, "utf8");
   const outdated = current.replace("## Fippo", "## Fippo (old template)");
@@ -559,6 +567,29 @@ const legacyManagedBlock = (companySentence, projectSentence = "") => [
   companySentence, projectSentence, "Старый рабочий текст.", "<!-- trelio-agent-workspaces:end -->",
 ].filter(Boolean).join("\n");
 
+test("the seven-line English binding gains the root rule without changing adjacent bytes", async () => {
+  const root = await makeRoot();
+  const file = path.join(root, "AGENTS.md");
+  // Pin the published template independently of the current formatter. A
+  // personal paragraph on either side must survive migration, including
+  // Markdown line breaks, CRLFs, marker spelling and a missing final newline.
+  const previous = [
+    "<!-- fippo-agent-workspaces:start -->", "## Fippo", "", englishCompanySentence, "",
+    "Use Fippo context for every request in this folder.", "<!-- fippo-agent-workspaces:end -->",
+  ].join("\n");
+  const prefix = "Local rule  \r\n\r\n";
+  const suffix = "\r\n\r\n# Journal\r\nПроверка  ";
+  await fs.writeFile(file, prefix + previous + suffix);
+  const diagnostic = await prepareTrelioFolderDiagnostic({ folderPath: root }, "codex");
+  assert.equal(diagnostic.status, "refresh_available");
+  assert.equal(await fs.readFile(file, "utf8"), prefix + previous + suffix);
+  await applyTrelioFolderOnboarding(diagnostic.refresh.action.arguments.parameters);
+  const upgraded = previous.replace("<!-- fippo-agent-workspaces:end -->",
+    managedRootRule + "\n<!-- fippo-agent-workspaces:end -->");
+  assert.equal(await fs.readFile(file, "utf8"), prefix + upgraded + suffix);
+  assert.equal((await prepareTrelioFolderDiagnostic({ folderPath: root }, "codex")).refresh, null);
+});
+
 test("Codex automatically refreshes only the active matching block, without Git or a second write", async () => {
   const root = await makeRoot();
   const base = path.join(root, "AGENTS.md");
@@ -578,7 +609,8 @@ test("Codex automatically refreshes only the active matching block, without Git 
   const scopes = [{ companySlug, projectSlug: legacyProject.slug }];
   assert.equal(await refreshCodexFolderInstructions(root, scopes), true);
   const expected = ["<!-- trelio-agent-workspaces:start -->", "## Fippo", "", englishCompanySentence,
-    "", englishProjectSentence, "", "Use Fippo context for every request in this folder.", "<!-- trelio-agent-workspaces:end -->"].join("\n");
+    "", englishProjectSentence, "", "Use Fippo context for every request in this folder.", managedRootRule,
+    "<!-- trelio-agent-workspaces:end -->"].join("\n");
   assert.equal(await fs.readFile(target, "utf8"), prefix + expected + suffix);
   assert.equal(await fs.readFile(base, "utf8"), "Inactive");
   assert.equal(await fs.readFile(path.join(root, "CLAUDE.md"), "utf8"), "Personal");
@@ -776,7 +808,7 @@ for (const [index, sentence] of legacyCompanySentences.entries()) {
       assert.equal(after, prefix + [
         "<!-- trelio-agent-workspaces:start -->", "## Fippo", "", englishCompanySentence, "",
         ...(projectBound ? [englishProjectSentence, ""] : []),
-        "Use Fippo context for every request in this folder.", "<!-- trelio-agent-workspaces:end -->",
+        "Use Fippo context for every request in this folder.", managedRootRule, "<!-- trelio-agent-workspaces:end -->",
       ].join("\n") + suffix);
       const repeated = await prepareTrelioFolderDiagnostic({ folderPath: root }, "codex");
       assert.equal(repeated.status, "ready");
@@ -990,10 +1022,10 @@ test("an existing exact binding can refresh beside unrelated root materials with
 });
 
 test.after(async () => {
-  await Promise.all([...temporaryRoots].map((root) => fs.rm(root, {
-    recursive: true,
-    force: true,
-  })));
+  await Promise.all([...temporaryRoots].map(async root => {
+    await unlockTestInstructions(root);
+    await fs.rm(root, { recursive: true, force: true });
+  }));
 });
 
 test("ordinary folder onboarding prepares and applies one exact reusable plan", async () => {
@@ -1028,6 +1060,31 @@ test("ordinary folder onboarding prepares and applies one exact reusable plan", 
   const repeated = await prepareTrelioFolderOnboarding({ folderPath: root, ...binding });
   assert.equal(repeated.plan.status, "already_configured");
   assert.equal(repeated.plan.apply, null);
+});
+
+test("repeat setup restores lost protection without replacing a current binding", async () => {
+  const root = await configuredRoot();
+  const file = path.join(root, "AGENTS.md");
+  const original = await fs.readFile(file);
+  const expected = process.platform === "darwin" ? "immutable" : "read_only";
+  const diagnose = () => prepareTrelioFolderDiagnostic({ folderPath: root }, "codex");
+  assert.equal((await diagnose()).instructions.protection, expected);
+
+  // Simulate an editor that cleared a flag without touching the bytes. A
+  // content-only plan would incorrectly treat this folder as fully configured.
+  await unlockTestInstructions(root);
+  const { plan } = await prepareTrelioFolderOnboarding({ folderPath: root, ...binding });
+  assert.equal(plan.status, "ready_to_apply");
+  assert.deepEqual(plan.changes.map(({ path: name, action }) => [name, action]),
+    [["AGENTS.md", "protect"], ["CLAUDE.md", "none"]]);
+  const result = await handleTrelioWorkspaceActionOperation("https://trelio.example", plan.apply.arguments,
+    { runBridge: async () => assert.fail("Protection is local to the folder binding") });
+  assert.equal(result.status, "applied");
+  assert.deepEqual(await fs.readFile(file), original);
+  const verified = await diagnose();
+  assert.equal(verified.status, "ready");
+  assert.equal(verified.instructions.protection, expected);
+  assert.equal(verified.refresh, null);
 });
 
 test("an active AGENTS.override.md requires an explicit target decision", async () => {
@@ -1216,9 +1273,10 @@ const unusualFolderNames = process.platform === "win32"
   : ["Рабочая папка", "Work\nFolder", "Work\rFolder", "Work\tFolder", "Work ", "Work\n",
     "Work\nHEAD 0000000\n\nworktree fake"];
 for (const name of unusualFolderNames) {
-  test(`service Git handles the literal folder name ${JSON.stringify(name)}`, async () => {
+  test(`service Git handles the literal folder name ${JSON.stringify(name)}`, async t => {
     const parent = await makeRoot();
     const root = path.join(parent, name);
+    t.after(() => unlockTestInstructions(root));
     await fs.mkdir(root);
     await runGit(root, "init");
     const prepared = await prepareLegacyGitOnboarding({ folderPath: root, ...binding });

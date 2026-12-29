@@ -143,6 +143,8 @@ import {
   materializeLocalAttachment,
 } from "./trelio-local-attachments.mjs";
 import {
+  FOLDER_INSTRUCTION_CLEANUP,
+  applyInstructionCleanup,
   TRELIO_FOLDER_ONBOARDING_OPERATION,
   applyTrelioFolderOnboarding,
   isMultiToolBoundSkillAction,
@@ -223,6 +225,7 @@ const WORKSPACE_RUN_LEASE_FAILURE_CODES = [
 ];
 const TRELIO_WORKSPACE_ACTION_OPERATIONS = new Set([
   "merge",
+  FOLDER_INSTRUCTION_CLEANUP,
   TRELIO_FOLDER_ONBOARDING_OPERATION,
   "doctor",
   "login",
@@ -11475,6 +11478,14 @@ export const buildTrelioWorkspaceActionInvocation = (rawInput, { managedBrowserF
   if (operation === TRELIO_FOLDER_ONBOARDING_OPERATION) {
     return buildFolderOnboardingActionInvocation(parameters);
   }
+  if (operation === FOLDER_INSTRUCTION_CLEANUP) {
+    // Keep the plan and its local path out of bridge argv. The owner checks
+    // the closed per-item schema and recomputes the plan from disk at apply.
+    assertWorkspaceActionKeys(parameters, new Set([
+      "folderPath", "clientKind", "reviewId", "items", "userApprovedPlanHash", "verifiedItems",
+    ]));
+    return { operation, parameters, workingDirectory: null, argumentsList: [], localRuntimeAction: true };
+  }
   if (operation === "download_file") {
     assertWorkspaceActionKeys(parameters, new Set(["workspaceId", "workspaceHead", "filePath"]));
     // Protected paths stay in this process; they never enter child argv or env.
@@ -12465,6 +12476,9 @@ export const executeTrelioWorkspaceActionOperation = async (
     throw new TrelioLocalContextError("TRELIO_BROWSER_SESSION_REQUIRED", "Use the original Fippo browser connection.");
   if (invocation.operation === TRELIO_FOLDER_ONBOARDING_OPERATION) {
     return folderOnboardingApply(invocation.parameters);
+  }
+  if (invocation.operation === FOLDER_INSTRUCTION_CLEANUP) {
+    return applyInstructionCleanup(invocation.parameters);
   }
   if (invocation.operation === "download_file") {
     return downloadAcceptedWorkspaceFile(origin, invocation.parameters, { signal });

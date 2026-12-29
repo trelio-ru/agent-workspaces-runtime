@@ -21,6 +21,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import { unlockTestInstructions } from "./folder-instructions-fixture.mjs";
 import { applyTrelioFolderOnboarding, prepareTrelioFolderOnboarding } from "../host-runtime/scripts/trelio-folder-onboarding.mjs";
 import { ACCOUNT_SETUP_REQUIRED_BRIDGE_EXIT, ACCOUNT_DIAGNOSTIC_BRIDGE_EXIT } from "../host-runtime/scripts/trelio-skill-accounts.mjs";
 
@@ -3067,6 +3068,7 @@ const verifyOpenWithLazyParentContext = async ({ codexGit = false } = {}) => {
     assert.ifError(serverError);
   } finally {
     await new Promise((resolve) => server.close(resolve));
+    if (codexGit) await unlockTestInstructions(workingFolderDirectory);
     if (process.platform !== "win32") {
       await execFileAsync("chmod", ["-R", "u+w", temporaryDirectory]).catch(() => undefined);
     }

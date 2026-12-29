@@ -702,6 +702,10 @@ publication tooling также остаются вне этого публичн
   использует current template/CAS/read-back; без тестовых задач/Run и отправки
   отчёта. Чтение не подтверждает save. [Контракт](docs/agent-workspace-runtime.md#readiness-diagnostics).
 - Привязка и работа папки Codex – [контракт](docs/agent-workspace-runtime.md#folder-service-git).
+  [Защищай корневой файл привязки](docs/agent-workspace-runtime.md#folder-instruction-review).
+  При наличии записей вне блока сохраняй их байты. Для очистки нужен отдельный
+  согласованный план и проверка каждого источника или принятой ревизии.
+  Не передавай текст в диагностику. Не снимай защиту вручную.
   Scope берётся только из точного managed-блока активного `AGENTS.md` или
   `AGENTS.override.md`. Единственная проверка внешнего Git после определения
   корня – действующее корневое правило `/workspaces/`. Если правило не

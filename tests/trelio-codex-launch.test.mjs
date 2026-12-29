@@ -9,6 +9,7 @@ import { inspectCodexLaunchFolder, synchronizeDesktopLaunchFolder, codexLaunchFo
 import { createHash, randomUUID } from "node:crypto";
 import { BrowserOpenError, TrelioApiError, findTrelioWorkingFolderRoot, readWorkingFolderInstructionFile } from "../host-runtime/scripts/trelio-workspace.mjs";
 import { prepareTrelioFolderDiagnostic } from "../host-runtime/scripts/trelio-folder-onboarding.mjs";
+import { unlockTestInstructions } from "./folder-instructions-fixture.mjs";
 import { handleLocalMcpMessage, handleToolCall } from "../host-runtime/scripts/trelio-remote-mcp.mjs";
 
 const managed = line => `<!-- trelio-agent-workspaces:start -->\n## Trelio\n${line}\n<!-- trelio-agent-workspaces:end -->\n`;
@@ -241,12 +242,23 @@ import vm from "node:vm";
 
 const wizardFixture = async (t, pairedSetup = false, { openWizard = true } = {}) => {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "trelio-wizard-")));
-  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  // Capture the exact selected roots, including platform-specific defaults.
+  // A failed registration can already have installed a protected instruction
+  // file, so record the local inspection before any simulated network error.
+  const folders = new Set();
+  t.after(async () => {
+    for (const folder of folders) await unlockTestInstructions(folder);
+    await fs.rm(root, { recursive: true, force: true });
+  });
   const origin = "https://trelio.ru", files = new Map();
   let rows = [], puts = 0, allowed = true, loseResponse = false, memberId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
   const originalMemberId = memberId;
   const company = { id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", name: "Company A", slug: "company-a" };
   const bridge = { ...localBridge, resolveWorkspaceBridgeConfigDirectory: () => path.join(root, "private"),
+    findTrelioWorkingFolderRoot: async selected => {
+      if (selected === root || selected.startsWith(root + path.sep)) folders.add(selected);
+      return findTrelioWorkingFolderRoot(selected);
+    },
     readPrivateJsonFile: async file => files.get(file) ?? {},
     writePrivateJsonFile: async (file, value) => files.set(file, structuredClone(value)),
     loadToken: async () => "twb_wizard-fixture",
@@ -474,6 +486,7 @@ test("wizard recovery cannot repair Git by overwriting an intervening company bi
     register: async (input, dependencies) => {
       const receipt = await registerAndVerifyCodexLaunchFolder(input, dependencies);
       await execFileAsync("git", ["init", "--quiet"], { cwd: folderPath });
+      await unlockTestInstructions(folderPath);
       await fs.writeFile(instructionPath, replacement);
       return receipt;
     },
@@ -571,8 +584,13 @@ test("wizard creates a chosen folder, preserves existing text, registers and rea
   assert.equal(result._meta["trelio/codexConnection"].folderPath, chosen);
   const instruction = path.join(chosen, "AGENTS.md");
   const humanText = "# My existing human rules\n\n" + await fs.readFile(instruction, "utf8");
+  await unlockTestInstructions(chosen);
   await fs.writeFile(instruction, humanText);
-  await fixture.action("connect");
+  const reconnect = await fixture.action("connect");
+  assert.ok(reconnect.structuredContent.instructionReview);
+  assert.ok(!JSON.stringify(reconnect.structuredContent).includes(chosen));
+  assert.doesNotMatch(JSON.stringify(reconnect), /My existing human rules/u);
+  assert.doesNotMatch(JSON.stringify([...fixture.files.values()]), /instructionReview/u);
   assert.equal(await fs.readFile(instruction, "utf8"), humanText);
   assert.equal(fixture.puts, 1, "Retry reconciles the same immutable registration");
   const reopened = (await fixture.open())._meta["trelio/codexConnection"];
@@ -583,6 +601,7 @@ test("wizard creates a chosen folder, preserves existing text, registers and rea
   const denied = await fixture.action("connect");
   assert.equal(denied.isError, true);
   assert.equal(denied.structuredContent.verified, false);
+  assert.equal(denied.structuredContent.instructionReview, undefined);
   assert.ok(!JSON.stringify(denied).includes("native private message"));
 });
 
@@ -1001,8 +1020,12 @@ test("manual Codex onboarding configures only the native chat's selected root an
   assert.equal(await fs.readFile(path.join(foreign, "AGENTS.md"), "utf8"), existingBinding);
   assert.equal(fixture.puts, 0);
 
-  assert.deepEqual(JSON.parse((await call(selected, { threadId })).result.content[0].text), { connected: true });
-  assert.deepEqual(JSON.parse((await call(selected, { threadId })).result.content[0].text), { connected: true });
+  const initial = JSON.parse((await call(selected, { threadId })).result.content[0].text);
+  assert.equal(initial.connected, true);
+  assert.ok(initial.instructionReview);
+  assert.ok(!JSON.stringify(initial).includes(selected));
+  assert.doesNotMatch(JSON.stringify(initial), /Personal instructions/u);
+  assert.deepEqual(JSON.parse((await call(selected, { threadId })).result.content[0].text), initial);
   const saved = await fs.readFile(path.join(selected, "AGENTS.md"), "utf8");
   assert.ok(saved.startsWith(personal));
   assert.match(saved, /This folder is linked to the company .+`company-a`/u);
@@ -1261,6 +1284,33 @@ test("chat opens the Mac default and resumes the private choice after trust with
   assert.equal(f.puts, 1);
   assert.equal(launches, 1);
   assert.match(await fs.readFile(path.join(folder, "AGENTS.md"), "utf8"), /company-a/u);
+});
+
+test("chat setup returns only the current review from the bound folder after browser verification", async t => {
+  const { f, projects, opts, connect } = await chatFixture(t);
+  const folder = path.join(f.root, "Local picker choice");
+  await fs.mkdir(folder);
+  const file = path.join(folder, "AGENTS.md");
+  await fs.writeFile(file, canonical);
+  projects.push({ projectId: "one", folderPaths: [folder] });
+  // Even a cancelled browser exchange rechecks the registered folder. Only
+  // that latest check sees instructions added while the user was away.
+  opts.confirmBrowser = async () => {
+    await unlockTestInstructions(folder);
+    await fs.appendFile(file, "\n## A private local note\n");
+    throw Object.assign(new Error("cancelled"), { code: "DESKTOP_BROWSER_CONFIRMATION_UNCONFIRMED" });
+  };
+  const result = await connect(folder);
+  assert.equal(result.stage, "browser_pending");
+  assert.equal(result.folderRegistered, true);
+  assert.ok(result.instructionReview);
+  assert.deepEqual(result.instructionReview, (await prepareTrelioFolderDiagnostic({ folderPath: folder }, "codex")).instructionReview);
+  assert.doesNotMatch(JSON.stringify(result), /Local picker choice|A private local note/u);
+  opts.confirmBrowser = async () => ({ connected: true });
+  const retry = await connect("saved");
+  assert.equal(retry.stage, "ready");
+  assert.ok(retry.instructionReview);
+  assert.equal(f.puts, 1);
 });
 
 test("Windows setup reconciles a lost create reply by exact root, never by name or success code", async t => {
@@ -1522,6 +1572,7 @@ test("wizard App handles real host RPC, disables duplicate actions and renders v
   const fixtureGit = (...args) => execFileAsync("git", args, { cwd: existing, encoding: "utf8",
     env: { ...process.env, GIT_INDEX_FILE: index } });
   await fs.writeFile(retainedNote, noteBytes);
+  await fs.writeFile(path.join(existing, "AGENTS.md"), "# Private wizard rule\n");
   await fixtureGit("add", "--", "retained-note.txt");
   const { stdout } = await fixtureGit("write-tree");
   await fs.rm(index);
@@ -1539,6 +1590,9 @@ test("wizard App handles real host RPC, disables duplicate actions and renders v
   const [connect] = calls;
   const submitted = await handleCodexConnectionAction(fixture.origin, structuredClone(connect.params.arguments), { bridge: fixture.bridge,
     listProjectFolders: async () => [{ projectId: "existing", folderPaths: [existing] }] });
+  const { instructionReview } = submitted.structuredContent;
+  assert.ok(instructionReview);
+  assert.doesNotMatch(JSON.stringify(instructionReview), /Private wizard rule|existing-git-folder/u);
   receive({ jsonrpc: "2.0", id: connect.id, result: submitted });
   assert.match(await fs.readFile(path.join(existing, "AGENTS.md"), "utf8"), /trelio-agent-workspaces:start/u);
   assert.match(await fs.readFile(path.join(existing, ".gitignore"), "utf8"), /^\/workspaces\/$/mu);
@@ -1578,7 +1632,7 @@ test("wizard App handles real host RPC, disables duplicate actions and renders v
   assert.equal(elements.get("confirm-browser").disabled, false);
   assert.doesNotMatch(elements.get("browser-help").textContent, /Привязка подтверждена/u);
   assert.deepEqual(await checkReceipt(), {
-    presentation: "presented", folderSelected: true, folderRegistered: true, browserConfirmed: false,
+    presentation: "presented", folderSelected: true, folderRegistered: true, browserConfirmed: false, instructionReview,
   });
 
   const retryBinding = elements.get("confirm-browser").onclick();
@@ -1601,7 +1655,7 @@ test("wizard App handles real host RPC, disables duplicate actions and renders v
   const { checkId } = opened.structuredContent.presentationCheck.arguments;
   assert.equal((await checkReceipt({ checkId: checkId.slice(0, -1) })).code, "CODEX_CONNECTION_PRESENTATION_UNAVAILABLE");
   assert.deepEqual(await checkReceipt(), {
-    presentation: "presented", folderSelected: true, folderRegistered: true, browserConfirmed: true,
+    presentation: "presented", folderSelected: true, folderRegistered: true, browserConfirmed: true, instructionReview,
   });
   assert.equal(fixture.puts, 1, "Browser retry never repeats folder registration");
 

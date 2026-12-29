@@ -627,6 +627,17 @@ export const buildTrelioInstallationDiagnostic = ({
   });
   const folder = workingFolder ?? { status: "not_checked",
     reasonCode: timedOutStages.has("working_folder") ? "TRELIO_INSTALLATION_DIAGNOSTIC_STAGE_TIMEOUT" : "CLIENT_WORKING_FOLDER_REQUIRED" };
+  // Permission to diagnose or restore the binding never includes removal
+  // of local notes. Keep this separate from prerequisite failures, so the
+  // agent can still make the protected reads needed for the comparison.
+  if (folder.instructionReview) warnings.push({
+    code: "FOLDER_INSTRUCTION_REVIEW_REQUIRED",
+    nextStep: "After the exact scope read and any refresh, follow the latest instructionReview.guidance. Offer one evidence-based review. Wait for separate approval before moving or deleting anything.",
+  });
+  if (folder.instructions?.protection === "unavailable") warnings.push({
+    code: "FOLDER_INSTRUCTION_PROTECTION_UNAVAILABLE",
+    nextStep: "Report that the filesystem lock could not be confirmed. Preserve the file and continue independent checks.",
+  });
   const localEvidence = localChecked ? local : {
     ...local, status: "not_checked",
     node: { status: "not_checked" }, git: { status: "not_checked" }, plugin: { status: "not_checked" },
@@ -740,7 +751,7 @@ export const buildTrelioInstallationDiagnostic = ({
         },
         instructionRefresh: {
           when: "workingFolder.refresh exists and the exact scope protected read succeeded",
-          instructions: "A diagnostic request includes refreshing the existing managed Fippo instructions unless the user forbids changes. Explain the exact local file delta, execute refresh.action unchanged, and verify its result. All other repairs require their existing setup/approval flow. Do not create/rebind scope, change trust/OAuth or use shell edits. Stale plans need a fresh diagnosis. Report the new-chat/session requirement after apply; unchanged templates are a no-op.",
+          instructions: "A diagnostic request includes refreshing the existing managed Fippo instructions unless the user forbids changes. Explain the exact local file delta, execute refresh.action unchanged, and verify its result. All other repairs require their existing setup/approval flow. Do not create/rebind scope, change trust/OAuth or use shell edits. Stale plans need a fresh diagnosis. Report the new-chat/session requirement only when newClientSessionRequired. Already protected, unchanged templates are a no-op. A protect action restores only the file lock. Report unavailable protection.",
         },
       } : {}),
       separation: [
