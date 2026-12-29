@@ -9126,7 +9126,10 @@ export const runStdioHost = async ({
         // The cache belongs to the shell even when execution has moved to a
         // signed runtime. Keep the original hook/skill paths alive, but never
         // put filesystem snapshot work into initialize or tool dispatch.
-        pluginPreservation = preservePlugin({ environment });
+        // Only the actual Codex stdio entry supplies a lane. Neither an MCP
+        // clientInfo claim nor an inherited CODEX_HOME can select migration.
+        pluginPreservation = preservePlugin({ environment,
+          ...(codexMcpRuntime && runtimeArguments[0] === "--codex" ? { codexProfile: runtimeArguments[1] } : {}) });
       }
     });
     return outputQueue;

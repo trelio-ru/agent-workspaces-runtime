@@ -4,8 +4,9 @@
  * Builds the independently publishable Trelio host runtime package.
  *
  * The stable plugin loader and Node resolver stay in the plugin shell. Only
- * executable runtime implementation is copied into the signed package, so a
- * routine host rollout cannot modify Codex plugin registration or hooks.
+ * executable runtime implementation is copied into the signed package.
+ * Codex migration obtains the pinned standalone launcher separately and
+ * switches the verified profile without packaging or changing its hooks.
  */
 import fs from "node:fs/promises";
 import os from "node:os";

@@ -6,7 +6,8 @@ import path from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
 import { promisify } from "node:util";
-import { runStdioHost } from "../host-runtime/scripts/trelio-remote-mcp.mjs";
+import { runStdioHost, runCodexMcpStdioHost } from "../host-runtime/scripts/trelio-remote-mcp.mjs";
+import { pluginDirectory } from "./test-layout.mjs";
 import { retainLoadedCodexPluginInstallation, restoreRetainedCodexPluginInstallations, startLoadedCodexPluginPreservation,
   readCodexPluginUpdateInventory, resolveInstalledCodexPluginBridge,
   validateCodexHookComponentRequirement, verifyCodexHookComponentIntegrity,
@@ -341,6 +342,170 @@ const fixture = async (profile = "human") => {
     TRELIO_HOST_RUNTIME_VERSION: "3.18.0",
   } };
 };
+
+// Start the actual two stdio lanes against one disposable Codex profile.
+// Only native discovery and Git transport are simulated. The loader comes
+// from the real cross-repository contract, normalized to Git blob bytes.
+const automaticCodexFixture = async t => {
+  const f = await fixture();
+  t.after(() => fs.rm(f.root, { recursive: true, force: true }));
+  const config = path.join(f.environment.CODEX_HOME, "config.toml");
+  const marketplace = path.join(f.root, "marketplace");
+  const name = "trelio-agent-workspaces", id = name + "@trelio-plugins";
+  const original = '[plugins."' + id + '"]\r\nenabled = true # retain this comment\r\n'
+    + '[mcp_servers.notes]\r\ncommand = "unrelated"\r\n';
+  await fs.writeFile(config, original);
+  await fs.mkdir(path.join(marketplace, ".agents/plugins"), { recursive: true });
+  await fs.writeFile(path.join(marketplace, ".agents/plugins/marketplace.json"), JSON.stringify({
+    name: "trelio-plugins", plugins: [{ name, source: { source: "local", path: "./plugins/" + name } }],
+  }));
+  const manifest = JSON.parse(await fs.readFile(path.join(pluginDirectory, ".codex-plugin/plugin.json"), "utf8"));
+  await fs.writeFile(path.join(f.plugin, ".codex-plugin/plugin.json"), JSON.stringify({ ...manifest,
+    version: f.environment.TRELIO_PLUGIN_VERSION }));
+  const state = { mirrors: [], source: "https://trelio.ru/downloads/codex/agent-workspaces.git" };
+  const configDirectory = path.join(f.root, "private", "Fippo");
+  const options = { ...f, configDirectory, resolveExecutable: async () => "fixture-codex",
+    fetchPublic: async () => { throw new Error("GitHub unreachable"); },
+    execFileCommand: async (_file, args) => ({ stdout: JSON.stringify(args[1] === "marketplace"
+      ? { marketplaces: [{ name: "trelio-plugins", marketplaceSource: { sourceType: "git", source: state.source },
+          root: marketplace }] }
+      : { installed: [{ pluginId: id, installed: true, enabled: true, version: f.environment.TRELIO_PLUGIN_VERSION }] }) }),
+    readGit: async (args, { env, signal, cwd }) => {
+      assert.ok(cwd.startsWith(configDirectory + path.sep));
+      assert.equal(env.GIT_ALLOW_PROTOCOL, "https");
+      assert.equal(env.GIT_TERMINAL_PROMPT, "0");
+      if (args[0] === "init") return;
+      if (args.includes("fetch")) {
+        state.mirrors.push(args.at(-2));
+        return state.fetch?.(signal);
+      }
+      assert.equal(args[0], "cat-file");
+      const prefix = "1a4c82665799762890131b5f10fb903f58938b75:plugins/trelio-agent-workspaces/";
+      assert.ok(args[2].startsWith(prefix));
+      const bytes = await fs.readFile(path.join(pluginDirectory, args[2].slice(prefix.length)), "utf8");
+      return { stdout: Buffer.from(state.corrupt ? "changed" : bytes.replaceAll("\r\n", "\n")) };
+    } };
+  const start = (codexProfile = "remote") => {
+    const life = startHumanCodexPluginPreservation({ ...options, codexProfile });
+    t.after(() => life.close());
+    return life;
+  };
+  return { config, original, configDirectory, state, options, start };
+};
+
+test("Codex accepts only the pinned public bootstrap without Git and refuses changed bytes", async t => {
+  for (const tamper of [true, false]) {
+    const { config, original, options, start, state } = await automaticCodexFixture(t);
+    const requested = new Set();
+    options.fetchPublic = async (url, init) => {
+      assert.equal(init.credentials, "omit");
+      assert.equal(init.redirect, "error");
+      assert.equal(init.headers, undefined);
+      const prefix = "https://raw.githubusercontent.com/trelio-ru/agent-workspaces/"
+        + "1a4c82665799762890131b5f10fb903f58938b75/plugins/trelio-agent-workspaces/scripts/";
+      assert.ok(url.startsWith(prefix));
+      const name = url.slice(prefix.length);
+      requested.add(name);
+      const content = await fs.readFile(path.join(pluginDirectory, "scripts", name), "utf8");
+      return new Response(content.replaceAll("\r\n", "\n") + (tamper ? " " : ""));
+    };
+    await start("unified").ready;
+    assert.equal(requested.size, 4);
+    assert.deepEqual(state.mirrors, []);
+    const actual = await fs.readFile(config, "utf8");
+    if (tamper) assert.equal(actual, original);
+    else assert.match(actual, /enabled = false/u);
+  }
+});
+
+test("Codex migrates once after initialize, without blocking MCP or changing the saved App names", async t => {
+  const { config, original, state, options, start } = await automaticCodexFixture(t);
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  state.fetch = async () => {
+    if (state.mirrors.length === 1) throw new Error("DNS unavailable");
+    await gate;
+  };
+  const input = new PassThrough(), output = new PassThrough(), frames = [];
+  output.on("data", bytes => frames.push(JSON.parse(bytes)));
+  let first;
+  const host = runCodexMcpStdioHost({ profile: "local", environment: options.environment,
+    inputStream: input, outputStream: output, preservePlugin: args => {
+      assert.equal(frames[0]?.id, 1);
+      first = start(args.codexProfile);
+      return first;
+    } });
+  try {
+    input.write('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}\n');
+    await waitUntil(() => state.mirrors.length === 2);
+    const second = start("remote");
+    input.write('{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n');
+    await waitUntil(() => frames.some(frame => frame.id === 2 && frame.result));
+    assert.equal(await fs.readFile(config, "utf8"), original);
+    release();
+    await Promise.all([first.ready, second.ready]);
+    const updated = await fs.readFile(config, "utf8");
+    assert.ok(updated.startsWith(original.replace("enabled = true", "enabled = false")));
+    assert.match(updated, /\[mcp_servers\.trelio-runtime\][\s\S]*"unified"/u);
+    assert.match(updated, /\[mcp_servers\.trelio-runtime-local\][\s\S]*"app-compat"/u);
+    assert.doesNotMatch(updated, /\[mcp_servers\.fippo-runtime\]/u);
+    const loader = JSON.parse(updated.match(/^args = (.*)$/mu)[1])[0];
+    assert.equal(path.basename(loader), "fippo.mjs");
+    await fs.access(loader);
+    await start().ready;
+    assert.equal(await fs.readFile(config, "utf8"), updated);
+    assert.deepEqual(state.mirrors, ["https://fippo.to", "https://fippo.ru"].map(
+      origin => origin + "/downloads/codex/agent-workspaces.git"));
+  } finally {
+    release();
+    input.end();
+    await host;
+  }
+});
+
+test("automatic Codex migration preserves refusals, edited config and the existing launcher on failure", async t => {
+  for (const reason of ["disabled", "absent", "foreign", "opt-out", "other-client", "conflict",
+    "corrupt", "offline", "user-edit", "native-update", "shutdown"]) {
+    await t.test(reason, async t => {
+      const { config, original, configDirectory, state, options, start } = await automaticCodexFixture(t);
+      let expected = original;
+      if (reason === "disabled") expected = original.replace("enabled = true", "enabled = false");
+      if (reason === "absent") expected = "";
+      if (reason === "foreign") state.source = "https://example.invalid/agent-workspaces.git";
+      if (reason === "opt-out") options.environment.TRELIO_WORKSPACE_DISABLE_AUTO_UPDATE = "1";
+      if (reason === "other-client") options.environment.CLAUDE_CODE_ENTRYPOINT = "cli";
+      if (reason === "conflict") expected += '[mcp_servers.trelio-runtime]\ncommand = "custom"\n';
+      await fs.writeFile(config, expected);
+      state.corrupt = reason === "corrupt";
+      state.fetch = async signal => {
+        if (reason === "offline") throw new Error("offline");
+        if (reason === "user-edit") {
+          expected += "# edited during download\n";
+          await fs.writeFile(config, expected);
+        }
+        if (reason === "native-update") {
+          // Codex can change the installed tree while config.toml still
+          // enables exactly the same ID. This chat owns only its snapshot.
+          await fs.writeFile(path.join(options.plugin, "scripts/hook.mjs"), "// replacement");
+        }
+        if (reason === "shutdown") await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+      };
+      const life = start();
+      if (reason === "shutdown") {
+        await waitUntil(() => state.mirrors.length === 1);
+        await life.close();
+      }
+      await life.ready;
+      assert.equal(await fs.readFile(config, "utf8"), expected);
+      const staged = ["user-edit", "native-update"].includes(reason);
+      const count = reason === "offline" ? 2 : (staged || ["corrupt", "shutdown"].includes(reason)) ? 1 : 0;
+      assert.equal(state.mirrors.length, count);
+      const remaining = await fs.readdir(path.join(configDirectory, "native-clients/codex"))
+        .catch(error => { if (error.code !== "ENOENT") throw error; return []; });
+      assert.ok(remaining.every(name => staged && name === "shells"));
+    });
+  }
+});
 
 for (const profile of ["human"]) {
   test(`${profile} live preservation restores an in-place empty native version root`, async () => {

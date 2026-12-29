@@ -917,6 +917,7 @@ export const planCodexTrelioHookRouting = async (options = {}) => (
 const writeCodexConfigAtomically = async ({
   prepared,
   filesystem = fs,
+  signal,
 }) => {
   const directory = path.dirname(prepared.configPath);
   await filesystem.mkdir(directory, { recursive: true, mode: 0o700 });
@@ -948,6 +949,9 @@ const writeCodexConfigAtomically = async ({
         "config.toml изменился после plan; перечитайте новый plan и подтвердите его отдельно.",
       );
     }
+    // A background transition belongs to the live MCP process. EOF during
+    // staging must leave the previous launcher selected for the next start.
+    signal?.throwIfAborted();
     await filesystem.rename(temporaryPath, prepared.configPath);
   } catch (error) {
     if (error instanceof CodexRoutingConfigError) throw error;
@@ -1182,6 +1186,7 @@ export const buildCodexStandaloneMcpPatch = (source, { nodePath, loaderPath, mig
 
 export const configureCodexStandaloneMcp = async ({
   nodePath, loaderPath, migratePlugin = false, verifyMigration,
+  onlyIfPluginEnabled = false, signal,
   configPath = resolveCodexConfigPath(), filesystem = fs,
 }) => {
   if (![nodePath, loaderPath].every(value => typeof value === "string" && path.isAbsolute(value)
@@ -1191,6 +1196,10 @@ export const configureCodexStandaloneMcp = async ({
   }
   const state = await readCodexConfig(configPath, filesystem);
   const patch = buildCodexStandaloneMcpPatch(state.source, { nodePath, loaderPath, migratePlugin, });
+  // An existing session can outlive an uninstall or another process's
+  // migration. Unlike an explicit install, never create or repair a direct
+  // registration in that case. Use the very same snapshot as the final CAS.
+  if (onlyIfPluginEnabled && !patch.migratedPlugin) return null;
   // Opt-in alone does not establish that older App calls used these names.
   // Qualify the loaded plugin before replacing the exact config snapshot.
   if (patch.migratedPlugin && await verifyMigration?.() !== true) {
@@ -1198,7 +1207,7 @@ export const configureCodexStandaloneMcp = async ({
       "Не подтверждён прежний native MCP-профиль. Сохраните действующее подключение.");
   }
   const changed = state.source !== patch.nextSource;
-  if (changed) await writeCodexConfigAtomically({ filesystem, prepared: {
+  if (changed) await writeCodexConfigAtomically({ filesystem, signal, prepared: {
     configPath,
     state,
     currentSha256: sha256(state.bytes),

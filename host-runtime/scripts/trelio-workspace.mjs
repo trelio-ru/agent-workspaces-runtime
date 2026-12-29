@@ -611,6 +611,8 @@ const CODEX_MARKETPLACE_NAME = "trelio-plugins";
 const CODEX_PLUGIN_ID = "trelio-agent-workspaces@trelio-plugins";
 const CODEX_OFFICIAL_MARKETPLACE_SOURCE =
   "https://github.com/trelio-ru/agent-workspaces.git";
+const codexMirrorPath = "/downloads/codex/agent-workspaces.git";
+const codexBootstrapMirrors = [FIPPO_SERVICE_ORIGIN, "https://fippo.ru"].map(origin => origin + codexMirrorPath);
 const MINIMUM_NODE_MAJOR_VERSION = 22;
 const RUNTIME_SESSION_DIAGNOSTIC_LIMIT = 256;
 const EXPECTED_RUNTIME_HOOK_COMMAND =
@@ -1123,10 +1125,10 @@ export const usesCodexMcpRuntime = (manifest) => {
 // locations. Only newly generated, user-facing launchers get a public path.
 // Saved bootstraps continue to select the old location on every restart.
 const brandedInstall = () => process.env.FIPPO_MCP_NAMES === "1";
-const installDirectory = () => !brandedInstall() ? resolveWorkspaceBridgeConfigDirectory()
-  : process.platform === "win32"
-    ? path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"), "Fippo", "workspace-bridge")
-    : path.join(os.homedir(), ".config", "fippo", "workspace-bridge");
+const fippoInstallDirectory = () => process.platform === "win32"
+  ? path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"), "Fippo", "workspace-bridge")
+  : path.join(os.homedir(), ".config", "fippo", "workspace-bridge");
+const installDirectory = () => !brandedInstall() ? resolveWorkspaceBridgeConfigDirectory() : fippoInstallDirectory();
 const standaloneEntry = () => brandedInstall() ? "fippo.mjs" : CODEX_STANDALONE_SHELL_FILES[0];
 const codexStandaloneShells = (configDirectory) =>
   path.join(configDirectory,"native-clients","codex","shells");
@@ -4448,7 +4450,7 @@ const runCodexJsonCommand = async (
 
 const assertOfficialCodexMarketplace = async ({
   execFileCommand = execFileAsync,
-  environment = process.env, profile = "human",
+  environment = process.env, profile = "human", standaloneMigration = false,
 } = {}) => {
   const selected = codexRetentionProfile(profile);
   const result = await runCodexJsonCommand(
@@ -4459,14 +4461,18 @@ const assertOfficialCodexMarketplace = async ({
   const matches=result.marketplaces.filter(item=>item?.name===selected.marketplace);
   const marketplace=matches.length===1?matches[0]:null;
 
-  if (
-    marketplace?.marketplaceSource?.sourceType !== "git"
-    || marketplace.marketplaceSource.source !== selected.repository
-  ) {
+  // Previous setup buttons registered the official mirror. Its historical
+  // URL identifies a local installation only. Never pass it to Git, and
+  // never extend the updater's list of trusted distribution repositories.
+  const source = marketplace?.marketplaceSource;
+  const recognizedMirror = standaloneMigration && profile === "human"
+    && [...codexBootstrapMirrors, DESKTOP_PROFILE_ORIGIN + codexMirrorPath].includes(source?.source);
+  if (source?.sourceType !== "git" || (source.source !== selected.repository && !recognizedMirror)) {
     throw new Error(
       "Тихое обновление разрешено только для официального Git marketplace Fippo.",
     );
   }
+  return marketplace;
 };
 
 // Native inventory and public discovery MUST interpret exactly the same fixed
@@ -4501,12 +4507,11 @@ export const readCodexPluginUpdateInventory = async ({profile = "human",
   if (typeof standaloneMigration !== "boolean" || standaloneMigration && profile !== "human") {
     throw new Error("Invalid standalone Codex migration profile.");
   }
-  await assertOfficialCodexMarketplace({execFileCommand, environment, profile});
-  const catalog = await runCodexJsonCommand(CODEX_MARKETPLACE_LIST_ARGUMENTS, {execFileCommand, environment});
-  const matches = catalog.marketplaces.filter(row => row.name === selected.marketplace);
-  if (matches.length !== 1 || typeof matches[0].root !== "string" || !path.isAbsolute(matches[0].root))
+  // Use the exact row that passed validation, including its local root.
+  const marketplace = await assertOfficialCodexMarketplace({execFileCommand, environment, profile, standaloneMigration});
+  if (typeof marketplace.root !== "string" || !path.isAbsolute(marketplace.root))
     throw new Error("Invalid native marketplace inventory.");
-  const manifestPath = path.join(matches[0].root, ".agents", "plugins", "marketplace.json");
+  const manifestPath = path.join(marketplace.root, ".agents", "plugins", "marketplace.json");
   const metadata = await filesystem.lstat(manifestPath);
   if (!metadata.isFile() || metadata.isSymbolicLink() || metadata.size > 256 * 1024)
     throw new Error("Unsafe marketplace manifest.");
@@ -4514,14 +4519,11 @@ export const readCodexPluginUpdateInventory = async ({profile = "human",
   const entries = standaloneMigration && manifest?.name === selected.marketplace && Array.isArray(manifest.plugins)
     ? manifest.plugins.filter(row => row?.name === selected.name) : null;
   const source = entries?.length === 1 ? entries[0].source : null;
-  const marketplaceSource = matches[0].marketplaceSource;
   // The official Git marketplace now bundles the human plugin inside its own
   // checkout. Migration only qualifies the already installed copy, so there is
   // no plugin distribution ref to resolve. The updater still requires its
   // immutable ref; a local marketplace or a different relative path is refused.
-  const bundledForMigration = marketplaceSource?.sourceType === "git"
-    && marketplaceSource.source === selected.repository
-    && source?.source === "local" && source.path === "./plugins/trelio-agent-workspaces"
+  const bundledForMigration = source?.source === "local" && source.path === "./plugins/trelio-agent-workspaces"
     && Object.keys(source).sort().join(",") === "path,source";
   const sourceVersion = bundledForMigration ? null : codexMarketplaceSourceVersion(manifest, profile);
   const hookProfile = profile === "humanHooks";
@@ -4784,7 +4786,19 @@ export const startHumanCodexPluginPreservation = (options = {}) => {
   const ready = main.ready.then(async entry => {
     if (closed || entry?.profile !== "human") return entry;
     const manifest = await readDiagnosticJsonFile(path.join(entry.installedPath, ".codex-plugin/plugin.json"));
-    if (usesCodexMcpRuntime(manifest.value)) return entry;
+    if (usesCodexMcpRuntime(manifest.value)) {
+      // The ordinary dedicated host and the shared broker both reach this
+      // point after sending initialize. The broker runs it once, not once
+      // per chat. A failed bootstrap leaves the current stdio session alive.
+      if (!closed && ["remote", "local", CODEX_RUNTIME_UNIFIED_PROFILE, FIPPO_RUNTIME_PROFILE].includes(options.codexProfile)) {
+        try {
+          await migrateLoadedCodexPlugin({ ...options, entry, environment, signal: migrationAbort.signal });
+        } catch {
+          if (!closed) process.stderr.write("Fippo: автоматический переход на прямой MCP отложен. Подключение сохранено.\n");
+        }
+      }
+      return entry;
+    }
     const requirement = await readHumanCodexHookComponentRequirement(entry.installedPath);
     if (!requirement || closed) return entry;
     let component = await inspectHookComponent({ ...options, pluginDirectory: entry.installedPath, environment });
@@ -22001,9 +22015,13 @@ const codexStandaloneDiagnosticCommand = ({ configPath, nodePath, loaderPath }) 
   return { command: nodePath, args, shellCommand: prefix + [nodePath, ...args].map(quote).join(" ") };
 };
 
-export const verifyCodexStandaloneMigration = async ({ environment, execFileCommand } = {}) => {
+export const verifyCodexStandaloneMigration = async ({ environment, execFileCommand, entry } = {}) => {
   const inventory = await readCodexPluginUpdateInventory({ environment, execFileCommand, standaloneMigration: true });
   if (inventory.state !== "installed") return false;
+  // A retained chat can outlive a marketplace update. Only the exact active
+  // installation can switch its own profile, never the version it replaced.
+  if (entry && (!sameLocalPath(entry.installedPath, inventory.installedPath)
+    || entry.treeSha256 !== inventory.treeSha256)) return false;
   const { value } = await readDiagnosticJsonFile(path.join(inventory.installedPath, ".codex-plugin", "plugin.json"));
   // A pre-native plugin can have different history namespaces and depends on
   // trusted hooks. Its enablement flag is not authority to migrate those Apps.
@@ -22029,14 +22047,22 @@ const stageStandaloneShell = async ({
     if (!info.isFile() || info.size > 256 * 1024) throw new Error("TRELIO_CODEX_SHELL_INVALID");
     return [name, await fs.readFile(source)];
   }));
+  return publishStandaloneShell({ files, configDirectory, claude, branded: brandedInstall() });
+};
+
+const publishStandaloneShell = async ({ files, configDirectory, claude = false, branded, expectedDigest }) => {
   // Include the public wrapper in the same immutable inventory. It delegates
   // to the original verified loader. Never repurpose an old shell's path.
-  if ((claude || brandedInstall())) files.push(["scripts/fippo.mjs", Buffer.from(
+  if (claude || branded) files.push(["scripts/fippo.mjs", Buffer.from(
     'process.env.FIPPO_MCP_NAMES = "1";\nconst { runLoaderCli } = await import("./trelio-host-runtime-loader.mjs");\nawait runLoaderCli();\n'
   )]);
   const digest = crypto.createHash("sha256")
     .update(JSON.stringify(files.map(([name,bytes])=>[path.basename(name),bytes.toString("base64")])))
     .digest("hex");
+  // Automatic migration obtains files independently of the running shell.
+  // Verify the entire selected bundle (including our own wrapper) against
+  // the pin in the signed runtime before publishing even the first byte.
+  if (expectedDigest && digest !== expectedDigest) throw new Error("FIPPO_CODEX_BOOTSTRAP_MISMATCH");
   const root = claude ? claudeShells(configDirectory) : codexStandaloneShells(configDirectory);
   await ensurePrivateDirectory(root);
   const directory = path.join(root,digest);
@@ -22064,7 +22090,117 @@ const stageStandaloneShell = async ({
   } finally {
     await fs.rm(stage, { recursive: true, force: true });
   }
-  return path.join(directory, "scripts", claude ? "fippo.mjs" : standaloneEntry());
+  return path.join(directory, "scripts", claude || branded ? "fippo.mjs" : CODEX_STANDALONE_SHELL_FILES[0]);
+};
+
+// This is the public bootstrap used by Fippo v0.62.1. The plugin launching
+// this process can still contain the pre-fallback loader. Do not copy it,
+// update the marketplace, execute a checkout, or trust a moving branch tip.
+const codexBootstrapCommit = "1a4c82665799762890131b5f10fb903f58938b75";
+const codexBootstrapDigest = "3dc467d05f3a73650cb85eb50337d0fabd436b81e25f2c06edaaa4f26cfe86c0";
+
+// The public source is about 48 KiB. Fetch only those blobs first: the
+// static mirrors require transferring the entire Git history even for one
+// file. A blocked GitHub route falls back to the two official Git mirrors.
+// No OAuth headers or local filenames are sent to any of the three.
+const readCodexBootstrapFiles = async ({ fetchPublic, signal }) => {
+  const pending = new AbortController();
+  const requestSignal = AbortSignal.any([signal, pending.signal, AbortSignal.timeout(20_000)]);
+  const base = "https://raw.githubusercontent.com/trelio-ru/agent-workspaces/" + codexBootstrapCommit
+    + "/plugins/trelio-agent-workspaces/";
+  try {
+    return await Promise.all(CODEX_STANDALONE_SHELL_FILES.map(async name => {
+      const relative = "scripts/" + name;
+      const response = await fetchPublic(base + relative, {
+        signal: requestSignal, credentials: "omit", redirect: "error",
+      });
+      if (response.status !== 200) throw new Error("FIPPO_CODEX_BOOTSTRAP_UNAVAILABLE");
+      return [relative, await readBoundedResponseBuffer(response, 256 * 1024)];
+    }));
+  } finally {
+    // If any blob failed, do not leave the other requests active or mix
+    // files across providers. The digest covers all four files together.
+    pending.abort();
+  }
+};
+
+const readCodexBootstrapMirror = async ({ mirror, root, readGit, signal }) => {
+  const cwd = await fs.mkdtemp(path.join(root, ".bootstrap-"));
+  try {
+    // The static Git mirror serves a complete pack, not a shallow fetch.
+    // Read four raw blobs from the pinned tree. No worktree, filters, hooks,
+    // submodule, credential helper, user rewrite or redirect can select code.
+    const env = Object.fromEntries(Object.keys(process.env)
+      .filter(key => /^GIT_/iu.test(key)).map(key => [key, undefined]));
+    Object.assign(env, { HOME: cwd, USERPROFILE: cwd, GIT_CONFIG_GLOBAL: GIT_DISABLED_GLOBAL_CONFIG_PATH,
+      GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "", SSH_ASKPASS: "",
+      GIT_ALLOW_PROTOCOL: "https", GIT_NO_REPLACE_OBJECTS: "1" });
+    const options = { cwd, env, signal, windowsHide: true };
+    await readGit(["init", "--bare", "--quiet"], options);
+    await readGit(["-c", "credential.helper=", "-c", "http.followRedirects=false", "-c", "gc.auto=0",
+      "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", mirror, "HEAD"], options);
+    const files = [];
+    for (const name of CODEX_STANDALONE_SHELL_FILES) {
+      const relative = "scripts/" + name;
+      const object = codexBootstrapCommit + ":plugins/trelio-agent-workspaces/" + relative;
+      const { stdout } = await readGit(["cat-file", "blob", object], { ...options, encoding: null });
+      files.push([relative, stdout]);
+    }
+    return files;
+  } finally {
+    await fs.rm(cwd, { recursive: true, force: true, maxRetries: 3 });
+  }
+};
+
+// Only a loaded human Codex plugin reaches this function. Split registrations
+// have two independent processes, and the same user can open several chats.
+// Serialize them in the private shell store, then let the existing installer
+// parse the current TOML and fence its exact contents across the download.
+const migrateLoadedCodexPlugin = async ({
+  entry, environment, signal, configDirectory = fippoInstallDirectory(),
+  execFileCommand = execFileAsync, resolveExecutable = resolveCodexExecutable, readGit = runGit,
+  fetchPublic = globalThis.fetch,
+}) => {
+  if (environment.TRELIO_WORKSPACE_DISABLE_AUTO_UPDATE === "1" || environment.TRELIO_WORKSPACE_CLIENT_PROFILE
+    || environment.CLAUDE_CODE_ENTRYPOINT || environment.CLAUDE_ENV_FILE) return;
+  const root = path.dirname(codexStandaloneShells(configDirectory));
+  const loaderPath = path.join(codexStandaloneShells(configDirectory), codexBootstrapDigest, "scripts", "fippo.mjs");
+  await ensurePrivateDirectory(root);
+  const { withMirrorRetentionLock } = await import("./trelio-mirror-retention.mjs");
+  signal = AbortSignal.any([signal, AbortSignal.timeout(120_000)]);
+  return withMirrorRetentionLock(root, () => configureCodexStandaloneMcp({
+    configPath: resolveCodexConfigPath({ environment }), nodePath: process.execPath, loaderPath,
+    migratePlugin: true, onlyIfPluginEnabled: true, signal,
+    verifyMigration: async () => {
+      // Desktop may have no codex on PATH. Use the same native executable
+      // discovery and credential-free child environment as hook maintenance.
+      const executable = await resolveExecutable(environment, { signal });
+      if (!executable) return false;
+      const execute = (_command, args, options) => execFileCommand(executable, args, { ...options, signal,
+        env: { ...buildCodexEnvironment(environment), GIT_TERMINAL_PROMPT: "0", GIT_PAGER: "cat" } });
+      const stillLoaded = () => verifyCodexStandaloneMigration({ entry, environment, execFileCommand: execute });
+      if (!await stillLoaded()) return false;
+      let files = await readCodexBootstrapFiles({ fetchPublic, signal }).catch(() => null);
+      for (const mirror of codexBootstrapMirrors) {
+        if (files) break;
+        signal.throwIfAborted();
+        try {
+          files = await readCodexBootstrapMirror({ mirror, root, readGit,
+            signal: AbortSignal.any([signal, AbortSignal.timeout(45_000)]) });
+        } catch (error) {
+          // Switching read-only mirrors never retries configuration writes.
+          // A package mismatch below is final for this startup.
+          if (mirror === codexBootstrapMirrors.at(-1)) throw error;
+        }
+      }
+      signal.throwIfAborted();
+      const installed = await publishStandaloneShell({ files, configDirectory, branded: true,
+        expectedDigest: codexBootstrapDigest });
+      // Native updates may replace a plugin under the same enabled TOML
+      // key during a slow fetch. The config CAS alone cannot see this.
+      return sameLocalPath(installed, loaderPath) && await stillLoaded();
+    },
+  }), { signal });
 };
 
 // Keep the task-role installer on the same Codex inventory and digest.

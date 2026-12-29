@@ -78,6 +78,14 @@ test("Codex migration qualifies the official bundled marketplace without changin
   const options = { environment: { CODEX_HOME: codexHome }, execFileCommand };
   assert.equal(await verifyCodexStandaloneMigration(options), true);
   await assert.rejects(readCodexPluginUpdateInventory(options), /Invalid immutable plugin source/u);
+  for (const origin of ["https://fippo.to", "https://fippo.ru", "https://trelio.ru"]) {
+    marketplaceSource = { sourceType: "git", source: origin + "/downloads/codex/agent-workspaces.git" };
+    assert.equal(await verifyCodexStandaloneMigration(options), true);
+    // The old button's source qualifies only an existing installation.
+    // It must not become an approved update channel for plugin code.
+    await assert.rejects(readCodexPluginUpdateInventory(options), /официального Git marketplace/u);
+  }
+  marketplaceSource = official;
   await setPath("./foreign-plugin");
   await assert.rejects(verifyCodexStandaloneMigration(options), /Invalid immutable plugin source/u);
   await setPath("./plugins/trelio-agent-workspaces");
