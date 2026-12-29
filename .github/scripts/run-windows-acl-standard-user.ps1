@@ -46,6 +46,10 @@ if ($Child) {
   # cannot prove the desktop-user path works.
   & $nodePath (Join-Path $repositoryPath "tests\trelio-hook-private-session.test.mjs")
   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+  # The parent created an empty local alias on the disposable Windows host.
+  # Only this non-elevated fixture requires it. Running the JS suite directly
+  # on a developer machine never creates a group or requires Codex.
+  $env:TRELIO_TEST_CLAUDE_SANDBOX = "1"
   & $nodePath (Join-Path $repositoryPath "tests\trelio-windows-native-private.test.mjs")
   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
   # The shipped read-only diagnostic must work in the same ordinary account
@@ -68,6 +72,7 @@ $credential = New-Object System.Management.Automation.PSCredential(
 )
 $stdoutPath = Join-Path $env:RUNNER_TEMP "trelio-acl-standard-user.stdout.log"
 $stderrPath = Join-Path $env:RUNNER_TEMP "trelio-acl-standard-user.stderr.log"
+$sandboxGroup = $null
 
 try {
   New-LocalUser `
@@ -86,6 +91,10 @@ try {
   if ($administratorMembers -contains "$env:COMPUTERNAME\$userName") {
     throw "Windows ACL regression account unexpectedly has administrator rights."
   }
+
+  # Reproduce the local SID and its type without granting membership to
+  # anyone. Never reuse or remove a pre-existing group of the same name.
+  $sandboxGroup = New-LocalGroup -Name "CodexSandboxUsers"
 
   $repositoryPathBase64 = [System.Convert]::ToBase64String(
     [System.Text.Encoding]::UTF8.GetBytes($repositoryPath)
@@ -143,5 +152,6 @@ try {
   }
 } finally {
   Remove-LocalUser -Name $userName -ErrorAction SilentlyContinue
+  if ($sandboxGroup) { Remove-LocalGroup -SID $sandboxGroup.SID }
   $plainPassword = $null
 }

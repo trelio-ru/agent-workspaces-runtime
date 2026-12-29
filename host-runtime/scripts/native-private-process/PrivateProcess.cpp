@@ -125,10 +125,35 @@ bool privateDescriptorMatches(PSECURITY_DESCRIPTOR descriptor, PSID owner,
   return IsValidSid(aceSid) && EqualSid(aceSid, sid);
 }
 
+// Codex can grant its local sandbox group inherited ReadAndExecute on
+// profile files. Accept only that existing read footprint on Claude's index.
+// A positive mask excludes every write, delete, permission and ownership bit,
+// including any additional grant to the same SID in a different ACE.
+bool isInheritedCodexReader(const ACCESS_ALLOWED_ACE& ace, PSID trustee) {
+  constexpr DWORD readExecute = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+  if (!(ace.Header.AceFlags & INHERITED_ACE) || (ace.Mask & ~readExecute) != 0) return false;
+
+  // Resolve one fixed machine-qualified alias, never a name supplied by
+  // the record, its ACL or the environment. A domain namesake or a local
+  // user with this name must not qualify. A missing group is not evidence.
+  wchar_t machine[MAX_COMPUTERNAME_LENGTH + 1]{};
+  DWORD machineSize = MAX_COMPUTERNAME_LENGTH + 1;
+  if (!GetComputerNameW(machine, &machineSize)) return false;
+  const std::wstring name = std::wstring(machine) + L"\\CodexSandboxUsers";
+  wchar_t domain[MAX_COMPUTERNAME_LENGTH + 1]{};
+  DWORD domainSize = MAX_COMPUTERNAME_LENGTH + 1;
+  alignas(DWORD) BYTE group[SECURITY_MAX_SID_SIZE]{};
+  DWORD groupSize = sizeof(group);
+  SID_NAME_USE use{};
+  return LookupAccountNameW(nullptr, name.c_str(), group, &groupSize, domain, &domainSize, &use)
+      && use == SidTypeAlias
+      && CompareStringOrdinal(domain, -1, machine, -1, TRUE) == CSTR_EQUAL
+      && EqualSid(trustee, group);
+}
+
 // Claude creates these files with inherited profile permissions. Replacing
 // their DACL with Fippo's own private-state ACL could lock the package out.
-// Accept only the owner, normal Windows profile administrators and the exact
-// Claude package. Never grant rights, change ownership or resolve names.
+// Check every effective grant without changing the owner or the DACL.
 void readClaudeRecord(std::string_view id, HANDLE file, const BY_HANDLE_FILE_INFORMATION& info,
     PSID owner, PACL acl, PSID sid) {
   phase(id, "dacl_verify");
@@ -143,14 +168,15 @@ void readClaudeRecord(std::string_view id, HANDLE file, const BY_HANDLE_FILE_INF
     const auto* header = static_cast<const ACE_HEADER*>(raw);
     if ((header->AceFlags & INHERIT_ONLY_ACE) || header->AceType == ACCESS_DENIED_ACE_TYPE) continue;
     require(header->AceType == ACCESS_ALLOWED_ACE_TYPE && header->AceSize >= sizeof(ACCESS_ALLOWED_ACE));
-    PSID trustee = &static_cast<ACCESS_ALLOWED_ACE*>(raw)->SidStart;
+    auto* ace = static_cast<ACCESS_ALLOWED_ACE*>(raw);
+    PSID trustee = &ace->SidStart;
     require(IsValidSid(trustee) != FALSE);
     if (EqualSid(trustee, sid) || IsWellKnownSid(trustee, WinLocalSystemSid)
         || IsWellKnownSid(trustee, WinBuiltinAdministratorsSid)) continue;
     if (!package.value) {
       require(SUCCEEDED(DeriveAppContainerSidFromAppContainerName(L"Claude_pzs8sxrjxfjjc", &package.value)));
     }
-    require(EqualSid(trustee, package.value) != FALSE);
+    require(EqualSid(trustee, package.value) || isInheritedCodexReader(*ace, trustee));
   }
 
   // Read the very object whose descriptor was checked. A partially written

@@ -367,7 +367,7 @@ $item.SetAccessControl($acl)`;
 
 // Exercise the real worker for both MSIX layouts. Use a separate profile
 // per case so a record in the earlier location cannot mask a failed read.
-const checkClaudeMsixTab = async (t, relativeRoot) => {
+const prepareClaudeMsixTab = async (t, relativeRoot) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'fippo-claude-msix-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const account = crypto.randomUUID(), organization = crypto.randomUUID();
@@ -386,6 +386,12 @@ const checkClaudeMsixTab = async (t, relativeRoot) => {
   const binding = { account, organization, clientSessionId, claudeDesktopSessionId };
   const record = JSON.stringify({ cliSessionId: clientSessionId, sessionId: claudeDesktopSessionId,
     cwd: root, title: 'Рабочая вкладка' });
+  return { environment, binding, directory: path.toNamespacedPath(directory), file, record };
+};
+
+const checkClaudeMsixTab = async (t, relativeRoot) => {
+  const { environment, binding, file, record } = await prepareClaudeMsixTab(t, relativeRoot);
+  const { clientSessionId, claudeDesktopSessionId } = binding;
   await writeFile(file, record);
   // Establish the test account as owner even on elevated CI. A read-only
   // grant must survive both calls. The normal Fippo writer would replace it.
@@ -416,6 +422,79 @@ test('Claude MSIX tab is read without changing its ACL or accepting a shared rec
 
 test('Claude-Data tab uses the same read-only ACL checks as redirected roaming', windows, t =>
   checkClaudeMsixTab(t, ['Claude-Data', 'claude_pzs8sxrjxfjjc']));
+
+// The standard-user CI carrier owns the disposable alias. Use the real SID
+// and let Windows inherit each grant onto a newly created file, just as in
+// Claude-Data. The worker must identify the group by itself from the ACL.
+test('Claude-Data accepts inherited Codex sandbox RX only and preserves the descriptor', {
+  skip: process.platform !== 'win32' || process.env.TRELIO_TEST_CLAUDE_SANDBOX !== '1',
+}, async t => {
+  const { environment, binding, directory, file, record } =
+    await prepareClaudeMsixTab(t, ['Claude-Data', 'claude_pzs8sxrjxfjjc']);
+  environment.CLAUDE_CODE_DESKTOP_APP_VERSION = '20.3155.2';
+  const fixture = async (mode, rights = 'ReadAndExecute') => {
+    const script = `$ErrorActionPreference='Stop'
+$user=[Security.Principal.WindowsIdentity]::GetCurrent().User
+$group=[Security.Principal.NTAccount]::new([Environment]::MachineName,'CodexSandboxUsers').Translate([Security.Principal.SecurityIdentifier])
+$mode=$env:TRELIO_TEST_MODE
+if ($mode -eq 'inspect') {
+  $acl=[IO.FileInfo]::new($env:TRELIO_TEST_FILE).GetAccessControl()
+  $rules=@($acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference -eq $group })
+  if ($rules.Count -ne 1 -or !$rules[0].IsInherited -or $rules[0].AccessControlType -ne 'Allow' -or
+      $rules[0].FileSystemRights -ne [Security.AccessControl.FileSystemRights]'ReadAndExecute,Synchronize') { exit 2 }
+  # Hash the descriptor locally so assertion output never contains a SID.
+  $hash=[Security.Cryptography.SHA256]::Create().ComputeHash($acl.GetSecurityDescriptorBinaryForm())
+  [Console]::Write([Convert]::ToBase64String($hash))
+  exit 0
+}
+$explicit=$mode -eq 'explicit'
+$item=if ($explicit) { [IO.FileInfo]::new($env:TRELIO_TEST_FILE) } else { [IO.DirectoryInfo]::new($env:TRELIO_TEST_DIRECTORY) }
+$inherit=if ($explicit) { 'None' } else { 'ObjectInherit' }
+$acl=$item.GetAccessControl()
+$acl.SetAccessRuleProtection($true,$false)
+foreach ($rule in $acl.GetAccessRules($true,$false,[Security.Principal.SecurityIdentifier])) { $acl.RemoveAccessRuleSpecific($rule) }
+$acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($user,'FullControl',$inherit,'None','Allow'))
+$acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($group,$env:TRELIO_TEST_RIGHTS,$inherit,'None','Allow'))
+if ($mode -eq 'shared') {
+  $world=[Security.Principal.SecurityIdentifier]::new('S-1-1-0')
+  $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($world,'ReadAndExecute',$inherit,'None','Allow'))
+}
+$item.SetAccessControl($acl)`;
+    const result = await run(resolveWindowsPowerShellExecutable(), ['-NoProfile', '-NonInteractive',
+      '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], '', {
+      ...process.env, TRELIO_TEST_DIRECTORY: directory, TRELIO_TEST_FILE: file,
+      TRELIO_TEST_MODE: mode, TRELIO_TEST_RIGHTS: rights,
+    });
+    assert.equal(result.code, 0, 'synthetic sandbox ACL: ' + mode);
+    return result.stdout;
+  };
+
+  await fixture('inherited');
+  await writeFile(file, record);
+  const before = await fixture('inspect');
+  assert.equal(await observeClaudeDesktopLocalSession(binding.clientSessionId, { environment }), binding.claudeDesktopSessionId);
+  assert.equal(await readClaudeDesktopTitle(binding, { environment }), 'Рабочая вкладка');
+  assert.equal(await fixture('inspect'), before);
+  assert.equal(await readFile(file, 'utf8'), record);
+
+  // A refusal closes this worker. Require the precise ACL phase on every
+  // fresh request, so a path, startup or sharing error cannot pass the test.
+  const refused = async () => {
+    const worker = createPrivateAclWorker(windowsPrivateWorkerOptions());
+    try {
+      await assert.rejects(worker.readClaudeRecord(file), { operation: 'windows_acl.dacl_verify' });
+    } finally { await worker.close(); }
+  };
+  await fixture('explicit');
+  await refused();
+  for (const extra of ['WriteData', 'AppendData', 'Delete', 'ChangePermissions', 'TakeOwnership', 'shared']) {
+    await rm(file);
+    if (extra === 'shared') await fixture('shared');
+    else await fixture('inherited', 'ReadAndExecute,' + extra);
+    await writeFile(file, record);
+    await refused();
+  }
+});
 
 test('Claude-Data worker rejects another package even with a private file and valid IDs', windows, async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'fippo-claude-other-'));
