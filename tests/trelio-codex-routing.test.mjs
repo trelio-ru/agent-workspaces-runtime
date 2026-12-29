@@ -12,6 +12,7 @@ import {
   buildCodexRoutingConfigPatch,
   buildCodexStandaloneMcpPatch,
   configureCodexStandaloneMcp,
+  diagnoseCodexStandaloneMcp,
   inspectCodexTrelioHookSettings,
   readCodexPluginEnablement,
   parseCodexTrelioHookSettings,
@@ -69,6 +70,47 @@ test("standalone install upgrades only the former startup default and preserves 
     for (const value of ["59", "90", "'60'"]) {
       assert.throws(() => buildCodexStandaloneMcpPatch(previous.replace("  60 #", "  " + value + " #"), standalonePaths),
         { code: "TRELIO_CODEX_ROUTING_CONFIG_UNSUPPORTED" });
+    }
+  }
+});
+
+test("explicit Codex reinstall switches only the previous Fippo loader within the same profile", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "fippo-codex-upgrade-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const configPath = path.join(root, "config.toml");
+  const loader = digest => path.join(root, "Папка приложения", "native-clients", "codex", "shells",
+    digest, "scripts", "fippo.mjs");
+  const target = { ...standalonePaths, configPath,
+    loaderPath: loader("3dc467d05f3a73650cb85eb50337d0fabd436b81e25f2c06edaaa4f26cfe86c0") };
+  // Test both Git line endings, the fresh name and the two historical App
+  // names. A second install should leave even a reformatted array untouched.
+  for (const oldDigest of [
+    "0574f636060e982983b4b26474274de278d6853ca32236f52cc471a425d3d388",
+    "df2be59b9dcd4319ee11ae26803f343a77a1a178007808e7c79ba801402c4cf2",
+  ]) for (const initial of ["", legacyMainPlugin + "\r\nenabled = false\r\n"]) {
+    const old = loader(oldDigest);
+    const original = buildCodexStandaloneMcpPatch(initial, { ...target, loaderPath: old }).nextSource
+      .replaceAll("args = [", "args = [\r\n    ").replaceAll("startup_timeout_sec = 120", "startup_timeout_sec = 60")
+      + "# leave path unchanged here " + old + "\n";
+    const expected = original.replaceAll(JSON.stringify(old), JSON.stringify(target.loaderPath))
+      .replaceAll("startup_timeout_sec = 60", "startup_timeout_sec = 120");
+    await writeFile(configPath, original);
+    assert.equal((await diagnoseCodexStandaloneMcp(target)).status, "action_required");
+    assert.equal(await readFile(configPath, "utf8"), original);
+    assert.equal((await configureCodexStandaloneMcp(target)).changed, true);
+    assert.equal(await readFile(configPath, "utf8"), expected);
+    assert.equal((await configureCodexStandaloneMcp(target)).changed, false);
+    assert.equal((await diagnoseCodexStandaloneMcp(target)).status, "configured");
+    // One foreign value in the second table must cancel the entire edit.
+    for (const conflict of [
+      original.replace(oldDigest, "a".repeat(64)),
+      original.replace("Папка приложения", "Другой профиль"),
+      original.replace(initial ? '"app-compat"' : '"fippo"', '"foreign"'),
+      original.replace('"--codex"', '"extra","--codex"'),
+    ]) {
+      await writeFile(configPath, conflict);
+      await assert.rejects(configureCodexStandaloneMcp(target), { code: "TRELIO_CODEX_ROUTING_CONFIG_UNSUPPORTED" });
+      assert.equal(await readFile(configPath, "utf8"), conflict);
     }
   }
 });

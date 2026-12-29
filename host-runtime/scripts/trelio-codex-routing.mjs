@@ -566,7 +566,7 @@ const parseStringArray = (statement, equalsIndex) => {
     if (!raw.endsWith(quote)) {
       failUnsupported(`${TARGET_CONFIG_KEY} содержит незавершённую строку.`);
     }
-    values.push({ raw, comparable: decodeComparableTomlString(raw) });
+    values.push({ start, raw, comparable: decodeComparableTomlString(raw) });
     expectValue = false;
   }
 
@@ -985,18 +985,31 @@ const standaloneCodexServers = ({ nodePath, loaderPath }) => {
   ]);
 };
 
-const matchesStandaloneSetting = (statement, equalsIndex, expected, onEagerSetting) => {
+// stageStandaloneShell names the directory by the bytes of the four loader
+// files and the generated wrapper. Git can check out the same 1c629f70 commit
+// as LF or CRLF. Only these previous Fippo paths in the *same* shell store
+// belong to the installer. Never infer ownership from a hex directory alone.
+const previousCodexShellDigests = [
+  "0574f636060e982983b4b26474274de278d6853ca32236f52cc471a425d3d388",
+  "df2be59b9dcd4319ee11ae26803f343a77a1a178007808e7c79ba801402c4cf2",
+];
+
+const previousCodexLoaderPaths = loaderPath => {
+  const bundle = path.dirname(path.dirname(loaderPath));
+  const store = path.dirname(bundle);
+  if (path.basename(store) !== "shells" || path.basename(path.dirname(store)) !== "codex"
+    || loaderPath !== path.join(bundle, "scripts", "fippo.mjs")) return [];
+  return previousCodexShellDigests.map(digest => path.join(store, digest, "scripts", "fippo.mjs"));
+};
+
+const matchesStandaloneSetting = (statement, equalsIndex, expected, upgradeArray) => {
   if (Array.isArray(expected)) {
     // Native Codex can reformat arrays when saving other settings. Compare
     // parsed strings, preserving the user's original bytes on a no-op.
     try {
       const parsed = parseStringArray(statement, equalsIndex);
       const current = parsed.values.map(({ comparable }) => comparable);
-      if (onEagerSetting && keyPathEquals(current, ["deferred"])) {
-        onEagerSetting(parsed);
-        return true;
-      }
-      return keyPathEquals(current, expected);
+      return keyPathEquals(current, expected) || (upgradeArray?.(parsed, current) ?? false);
     } catch (error) {
       if (!(error instanceof CodexRoutingConfigError)) throw error;
       return false;
@@ -1006,8 +1019,11 @@ const matchesStandaloneSetting = (statement, equalsIndex, expected, onEagerSetti
   return typeof expected === "string" ? decodeComparableTomlString(value) === expected : value === String(expected);
 };
 
-const inspectCodexStandaloneConfig = (source, { nodePath, loaderPath, }) => {
+const inspectCodexStandaloneConfig = (source, { nodePath, loaderPath, reinstall = false }) => {
   const servers = standaloneCodexServers({ nodePath, loaderPath });
+  // A doctor invocation must still report a different launcher. Only the
+  // explicit installer can prepare a replacement after staging its own files.
+  const previousLoaders = reinstall ? previousCodexLoaderPaths(loaderPath) : [];
   const seen = new Map();
   // Only an explicit install applies upgrades. Diagnostics can recognize
   // older managed registrations without changing config.toml. Keep exact
@@ -1031,10 +1047,22 @@ const inspectCodexStandaloneConfig = (source, { nodePath, loaderPath, }) => {
       const expected = servers.get(name);
       // Only the visible Fippo server has an empty exclusion list.
       // Validate the complete table before applying any collected edit.
-      const upgrade = field === "omit_tools_from" && expected.omit_tools_from.length === 0
-        ? ({ valueStart, closingIndex }) => registrationEdits.push({
-          offset: statement.start + valueStart, end: statement.start + closingIndex + 1, text: "[]",
-        }) : null;
+      const upgrade = ({ valueStart, closingIndex, values }, current) => {
+        if (field === "omit_tools_from" && expected.omit_tools_from.length === 0
+          && keyPathEquals(current, ["deferred"])) {
+          registrationEdits.push({
+            offset: statement.start + valueStart, end: statement.start + closingIndex + 1, text: "[]",
+          });
+          return true;
+        }
+        // Change only argv[0]. A different profile, command or extra flag is
+        // still a conflict. Apply all edits together after both tables pass.
+        if (field !== "args" || !previousLoaders.includes(current[0])
+          || !keyPathEquals(current.slice(1), expected.args.slice(1))) return false;
+        const offset = statement.start + values[0].start;
+        registrationEdits.push({ offset, end: offset + values[0].raw.length, text: JSON.stringify(loaderPath) });
+        return true;
+      };
       // Both visible and App-only servers start the signed loader. Accept
       // only its exact former numeric default, never a user-selected timeout.
       const previousStartup = !isTable && field === "startup_timeout_sec"
@@ -1121,7 +1149,9 @@ export const diagnoseCodexStandaloneMcp = async ({ configPath, nodePath, loaderP
 };
 
 export const buildCodexStandaloneMcpPatch = (source, { nodePath, loaderPath, migratePlugin = false, }) => {
-  const { servers, seen, pluginAssignments, registrationEdits } = inspectCodexStandaloneConfig(source, { nodePath, loaderPath, });
+  const { servers, seen, pluginAssignments, registrationEdits } = inspectCodexStandaloneConfig(source, {
+    nodePath, loaderPath, reinstall: true,
+  });
   const newline = source.includes("\r\n") ? "\r\n" : "\n";
   const enabledPlugins = [...pluginAssignments.values()].filter(entry=>entry.value==="true");
   if (enabledPlugins.length && !migratePlugin) {
