@@ -154,7 +154,10 @@ task worktree is in a temporary directory. Set
 `TRELIO_AGENT_WORKSPACES_PLUGIN_ROOT` to the exact plugin directory or its
 repository root to test a separate checkout. An invalid override fails before
 running suites. Other local plans need no plugin checkout. Hosted workflow
-jobs still set the exact plugin directory in their own checkout.
+jobs still set the exact plugin directory in their own checkout. Every job
+running plugin preservation, including Windows ARM64, checks out the plugin
+under `_contracts/agent-workspaces` before the suite reads the manifest and
+the pinned launcher files. The worker artifact contains neither.
 
 Cross-repository checks read the plugin checkout separately. The shell
 manifest assertions cover the current Code Mode registrations, the 3.3.0

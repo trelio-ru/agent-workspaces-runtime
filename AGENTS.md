@@ -2655,6 +2655,8 @@ namespace команд и URI карточек доступны старым к�
   `action.arguments` до registry/process access; произвольный вход не отражается.
   Подсказки добавляются только ошибкам, а обычный context budget не увеличивается.
 - Cross-repository tests используют реальный plugin checkout.
+  Загружай его в каждом задании с `trelio-plugin-preservation`, включая
+  Windows ARM64. Тест перехода Codex читает манифест и загрузчики плагина.
   CI checkout является read-only input и
   не попадает в package. При независимом выпуске оболочки проверяй текущий и
   исторический manifest по [контракту CI](docs/runtime-ci.md#exact-tag-verification).
