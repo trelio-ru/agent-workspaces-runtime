@@ -95,7 +95,7 @@ import {
   resolveHostRuntimeInvocation,
   relayCodexStdio,
   runHostRuntime,
-  codexPoolDirectory, connectPrivatePipe, privatePipeServer, windowsPipeRecord,
+  codexPoolDirectory, connectElectedCodex, connectPrivatePipe, privatePipeServer, windowsPipeRecord,
 } from "../host-runtime/scripts/trelio-host-runtime-entry.mjs";
 
 test("cloud bridge uses a separate public grant profile before loading credentials", async () => {
@@ -313,6 +313,39 @@ test("shared Windows broker record binds the caller to one profile and one proce
   assert.equal(replacement.key.equals(record.key), false);
   await assert.rejects(windowsPipeRecord({ dpapi: async () => randomBytes(32) }, "local", "101"),
     /verification failed/u);
+});
+
+test("Unix broker closes its listener before the owner PID disappears", async () => {
+  // Model the period between EOF and waitpid without relying on when the
+  // test runner happens to reap the real SIGKILL fixture below.
+  const refused = Object.assign(new Error("listener closed"), { code: "ECONNREFUSED" });
+  const attempts = [];
+  let reads = 0;
+  const socket = await connectElectedCodex(
+    async () => ({ owner: ++reads < 4 ? "123" : "456" }),
+    async ({ owner }) => {
+      attempts.push(owner);
+      if (owner === "123") throw refused;
+      return "new socket";
+    }, async () => {});
+  assert.equal(socket, "new socket");
+  assert.deepEqual(attempts, ["123", "456"]);
+});
+
+test("Codex keeps a live owner and never retries a private pipe or a denied socket", async () => {
+  for (const [target, code, expectedWait] of [
+    [{ owner: "123" }, "ECONNREFUSED", 630],
+    [{ owner: "123" }, "EACCES", 0],
+    [{ address: "private pipe", key: Buffer.alloc(32) }, "ECONNREFUSED", 0],
+  ]) {
+    let opens = 0, wait = 0;
+    const failure = Object.assign(new Error("unavailable"), { code });
+    await assert.rejects(connectElectedCodex(async () => target,
+      async () => { opens++; throw failure; },
+      async delay => { wait += delay; }), error => error === failure);
+    assert.equal(opens, 1);
+    assert.equal(wait, expectedWait);
+  }
 });
 
 const sharedEntry = fileURLToPath(new URL("../host-runtime/scripts/trelio-host-runtime-entry.mjs", import.meta.url));

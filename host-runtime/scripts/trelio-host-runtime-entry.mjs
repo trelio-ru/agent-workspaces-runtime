@@ -268,7 +268,7 @@ const currentEndpoint = async (directory, worker) => {
   }
   const stat = await fs.lstat(address);
   if (!stat.isSocket() || stat.uid !== process.getuid() || (stat.mode & 0o077)) throw new Error("Invalid MCP socket");
-  return { address };
+  return { address, owner };
 };
 
 const startBroker = args => new Promise((resolve, reject) => {
@@ -379,7 +379,7 @@ const serveSharedCodex = async (profile, worker) => {
   }
 };
 
-const connectSharedCodex = async args => {
+const selectCodexEndpoint = async args => {
   const target = await withPoolWorker(async worker => {
     const directory = await poolDirectory(args[1], process.env, worker);
     const current = await currentEndpoint(directory, worker);
@@ -388,7 +388,10 @@ const connectSharedCodex = async args => {
     return currentEndpoint(directory, worker);
   });
   if (!target) throw new Error("MCP unavailable");
-  const { address, key } = target;
+  return target;
+};
+
+const openCodexEndpoint = ({ address, key }) => {
   if (key) return connectPrivatePipe(address, key);
   return new Promise((resolve, reject) => {
     const socket = net.createConnection(address);
@@ -396,6 +399,30 @@ const connectSharedCodex = async args => {
     socket.once("connect", () => resolve(socket));
   });
 };
+
+// A killed Unix broker can close its listener before its parent reaps it.
+// During that interval kill(pid, 0) still succeeds, but connecting to its
+// socket returns ECONNREFUSED. Give the original election a short grace
+// period (630 ms total). Only currentEndpoint may retire a claim, and only
+// after ESRCH. Never send a second connect to the same unresponsive owner.
+export const connectElectedCodex = async (select, open = openCodexEndpoint,
+  pause = delay => new Promise(resolve => setTimeout(resolve, delay))) => {
+  const target = await select();
+  try { return await open(target); }
+  catch (error) {
+    // Windows uses an authenticated pipe record without a Unix owner field.
+    // A failed handshake, ACL denial or sent frame must never enter this path.
+    if (!target.owner || error.code !== "ECONNREFUSED") throw error;
+    for (const delay of [10, 20, 40, 80, 160, 320]) {
+      await pause(delay);
+      const next = await select();
+      if (next.owner !== target.owner) return open(next);
+    }
+    throw error;
+  }
+};
+
+const connectSharedCodex = args => connectElectedCodex(() => selectCodexEndpoint(args));
 
 const isRequest = frame => frame.id != null && frame.method !== undefined;
 const initialized = { jsonrpc: "2.0", method: "notifications/initialized" };
