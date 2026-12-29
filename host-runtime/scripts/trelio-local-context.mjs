@@ -1,3 +1,4 @@
+import { fippoServiceOrigin } from "./trelio-public-service-diagnostic.mjs";
 import { readUtf16TextChunk, sliceUtf16CodePoints } from "./trelio-context-search-matching.mjs";
 import { TrelioLocalContextError } from "./trelio-local-context-error.mjs";
 import { MCP_UNFILED_CONTEXT_RESPONSE_TOOLS } from "./trelio-unfiled-response-policy.mjs";
@@ -1266,7 +1267,7 @@ const buildHydratedLocalActionTaskDocument = ({ task, document, mirror, origin }
     : `/${companySlug}/${projectSlug}/tasks/${taskNumber}/`;
   const taskUrl = typeof document?.url === "string" && document.url
     ? document.url
-    : new URL(publicPath, `${origin}/`).toString();
+    : new URL(publicPath, `${fippoServiceOrigin(origin)}/`).toString();
   const participants = Array.isArray(task.participants) ? task.participants : [];
   const controls = Array.isArray(task.controls) ? task.controls : [];
   const subtasks = Array.isArray(task.subtasks) ? task.subtasks : [];
@@ -5289,7 +5290,7 @@ export const searchAgentSecretsFromMirror = (mirror, rawInput) => {
       // trusted app origin, while retaining a usable relative locator for
       // standalone mirror tests and older cached manifests.
       publicUrl: mirror.origin
-        ? new URL(secret.publicPath, mirror.origin).toString()
+        ? new URL(secret.publicPath, fippoServiceOrigin(mirror.origin)).toString()
         : secret.publicPath,
       scope: {
         type: secret.scopeType,
@@ -6181,7 +6182,7 @@ const buildLocalListedTask = (mirror, record, rawInput) => {
     title: task.title,
     descriptionPreview: sliceUtf16CodePoints(String(task.descriptionPlainText || "").trim(), 0, 500),
     publicPath,
-    url: mirror.origin ? new URL(publicPath, mirror.origin).toString() : publicPath,
+    url: mirror.origin ? new URL(publicPath, fippoServiceOrigin(mirror.origin)).toString() : publicPath,
     archiveState: task.isArchived || task.archivedAt ? "archived" : "active",
     urgency: task.urgency,
     dueAt: task.dueAt ?? null,
@@ -6421,7 +6422,7 @@ const searchTasksFromMirror = (mirror, rawInput) => {
         ? new URL(
             result.parentTask.publicPath
               ?? `/${mirror.company.slug}/${result.projectSlug}/tasks/${result.parentTask.number}/`,
-            mirror.origin,
+            fippoServiceOrigin(mirror.origin),
           ).toString()
         : result.parentTask.publicPath
           ?? `/${mirror.company.slug}/${result.projectSlug}/tasks/${result.parentTask.number}/`,
@@ -6431,7 +6432,7 @@ const searchTasksFromMirror = (mirror, rawInput) => {
       taskId: result.taskId ?? record?.id,
       number,
       title: result.title,
-      url: mirror.origin ? new URL(publicPath, mirror.origin).toString() : publicPath,
+      url: mirror.origin ? new URL(publicPath, fippoServiceOrigin(mirror.origin)).toString() : publicPath,
       archivedAt: result.archivedAt ?? null,
       isArchived: Boolean(result.isArchived || result.archivedAt),
       company: buildLocalCompanySummary(mirror.company),
@@ -6440,7 +6441,7 @@ const searchTasksFromMirror = (mirror, rawInput) => {
         slug: project.slug,
         name: project.name,
         url: mirror.origin
-          ? new URL(project.publicPath ?? `/${mirror.company.slug}/${project.slug}/`, mirror.origin).toString()
+          ? new URL(project.publicPath ?? `/${mirror.company.slug}/${project.slug}/`, fippoServiceOrigin(mirror.origin)).toString()
           : project.publicPath ?? `/${mirror.company.slug}/${project.slug}/`,
       },
       parentTask,
@@ -8174,7 +8175,7 @@ const buildProposalLocalResult = (origin, hydrated) => {
   const taskUrl = typeof hydrated?.task?.url === "string"
     ? hydrated.task.url
     : typeof hydrated?.task?.publicPath === "string"
-      ? new URL(hydrated.task.publicPath, `${origin}/`).href
+      ? new URL(hydrated.task.publicPath, `${fippoServiceOrigin(origin)}/`).href
       : null;
   return {
     schemaVersion: 1,

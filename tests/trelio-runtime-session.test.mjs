@@ -554,11 +554,11 @@ test("native Codex reuses the chat after the paired credential changes across pr
   const source = `
     import assert from "node:assert/strict";
     const originalFetch = globalThis.fetch;
-    // Keep the native driver's origin and credential lookup intact. Only
-    // intercept HTTP at the test boundary and allow this fixture listener.
+    // Сессия и ключ устройства записаны до переезда. Проверяем реальный
+    // выбор нового сетевого адреса до передачи запроса тестовому серверу.
     globalThis.fetch = (input, options) => {
       const url = new URL(input);
-      assert.equal(url.origin, ${JSON.stringify(origin)});
+      assert.equal(url.origin, "https://fippo.to");
       return originalFetch(new URL(url.pathname + url.search, ${JSON.stringify(testHost)}), options);
     };
     const { prepareCodexMcpToolArguments } = await import(${JSON.stringify(new URL("../host-runtime/scripts/trelio-runtime-session.mjs", import.meta.url).href)});
@@ -638,7 +638,7 @@ test("Claude Local MCP signs its current model and effort through runtime regist
     const fetchToFixture = globalThis.fetch;
     globalThis.fetch = (input, options) => {
       const url = new URL(input);
-      if (url.origin !== ${JSON.stringify(origin)}) throw new Error("Unexpected origin");
+      if (url.origin !== "https://fippo.to") throw new Error("Unexpected origin");
       return fetchToFixture(new URL(url.pathname + url.search,
         ${JSON.stringify("http://127.0.0.1:" + server.address().port)}), options);
     };

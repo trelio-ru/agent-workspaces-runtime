@@ -4,7 +4,44 @@ import { EventEmitter } from 'node:events';
 import test from 'node:test';
 import { diagnoseWindowsHookStartup, probeProcess, probePublicHttps, probePublicHttpsWithRetries } from '../host-runtime/scripts/trelio-hook-startup-diagnostic.mjs';
 import { windowsPrivateWorkerOptions } from '../host-runtime/scripts/trelio-hook-private-session.mjs';
-import { diagnoseLocalPrerequisites } from '../host-runtime/scripts/trelio-workspace.mjs';
+import { diagnoseLocalPrerequisites, request } from '../host-runtime/scripts/trelio-workspace.mjs';
+import { diagnosePublicTrelioService } from '../host-runtime/scripts/trelio-public-service-diagnostic.mjs';
+import { sendAgentDiagnosticBatch } from '../host-runtime/scripts/trelio-agent-diagnostics.mjs';
+
+test('desktop startup uses Fippo for discovery and bridge without moving the paired account', async t => {
+  const profile = 'https://trelio.ru';
+  const host = 'https://fippo.to';
+  const probes = [];
+  const result = await diagnosePublicTrelioService(profile, {
+    fetchImpl: async (url, options) => {
+      probes.push(url.href);
+      assert.equal(options.credentials, 'omit');
+      if (url.pathname === '/mcp') return new Response(null, { status: 405 });
+      return Response.json({ resource: host + '/mcp', issuer: host });
+    },
+  });
+  assert.equal(result.state, 'available');
+  assert.deepEqual(probes.sort(), ['/.well-known/oauth-authorization-server', '/.well-known/oauth-protected-resource', '/mcp']
+    .map(path => host + path));
+  await sendAgentDiagnosticBatch(profile, [], {
+    readToken: async origin => { assert.equal(origin, profile); return 'fixture'; },
+    fetchImpl: async url => { assert.equal(url.origin, host); return new Response(null, { status: 204 }); },
+  });
+
+  // Сбой публичного DNS допускает запасной адрес только на этапе загрузки
+  // без учётных данных. Ни повторной записи, ни передачи токена туда нет.
+  const destinations = [];
+  t.mock.method(globalThis, 'fetch', async url => {
+    destinations.push(url.origin);
+    if (url.origin === host) throw Object.assign(new Error('DNS'), { code: 'ENOTFOUND' });
+    return new Response(null, { status: 204 });
+  });
+  await assert.rejects(request(profile, 'fixture', '/api/agent-workspaces/runtime-policy/sessions', { method: 'POST' }));
+  for (const origin of ['https://e2ee.trelio.ru', 'http://127.0.0.1:9010']) {
+    await request(origin, 'fixture', '/api/agent-workspaces/bridge-compatibility');
+  }
+  assert.deepEqual(destinations, [host, 'https://e2ee.trelio.ru', 'http://127.0.0.1:9010']);
+});
 
 test('startup diagnostic returns only measurements and bounds stdout/stderr without disclosing them', async () => {
   const output = await probeProcess({executable: process.execPath, captureStderr: true,
@@ -57,7 +94,7 @@ test('startup diagnostic cancels and reaps a child without waiting for the priva
 test('public HTTPS records stages and status without reading response data or following redirects', async () => {
   let destroyed = false;
   const result = await probePublicHttps({ requestHttps: (url, options, callback) => {
-    assert.equal(url, 'https://trelio.ru/api/health');
+    assert.equal(url, 'https://fippo.to/api/health');
     assert.deepEqual(options, { agent: false });
     const request = new EventEmitter(); request.destroy = () => {};
     queueMicrotask(() => {

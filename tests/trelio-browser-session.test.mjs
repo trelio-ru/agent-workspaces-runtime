@@ -752,7 +752,7 @@ test("the shared browser bootstrap changes only locked tarball URL after an npm 
     assert.deepEqual(calls[0].argv, calls[1].argv);
     const original = calls[0].lock.packages[packageKey], alternative = calls[1].lock.packages[packageKey];
     assert.equal(original.integrity, alternative.integrity);
-    assert.match(alternative.resolved, /^https:\/\/trelio\.ru\/media\/dependency-artifacts\/npm\/sha512\//u);
+    assert.match(alternative.resolved, /^https:\/\/fippo\.to\/media\/dependency-artifacts\/npm\/sha512\//u);
     assert.deepEqual(JSON.parse(fs.readFileSync(lockPath, "utf8")), calls[0].lock);
   } finally { fs.rmSync(root, {recursive: true, force: true}); }
 });

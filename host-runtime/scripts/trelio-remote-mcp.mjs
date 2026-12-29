@@ -122,7 +122,7 @@ import {
 } from "./trelio-workspace.mjs";
 import { taskWatchInput, taskWatchTool } from "./trelio-task-events.mjs";
 import { createWorkspaceFinishOperations } from "./trelio-workspace-finish-progress.mjs";
-import { diagnosePublicTrelioService } from "./trelio-public-service-diagnostic.mjs";
+import { DESKTOP_PROFILE_ORIGIN, FIPPO_SERVICE_ORIGIN, diagnosePublicTrelioService, fippoServiceOrigin } from "./trelio-public-service-diagnostic.mjs";
 import {
   TRELIO_INSTALLATION_DIAGNOSTIC_TOOL_NAME,
   TrelioInstallationDiagnosticError,
@@ -207,7 +207,7 @@ const remoteAdmissions = connectionResource(() => new Map());
 const oauthRefreshes = connectionResource(() => new Map());
 const remoteOAuthContinuations = connectionResource(() => new Map());
 
-const DEFAULT_ORIGIN = "https://trelio.ru";
+const DEFAULT_ORIGIN = DESKTOP_PROFILE_ORIGIN;
 const REMOTE_MCP_EXACT_CONFIG_SCHEMA_VERSION = 1;
 const REMOTE_MCP_CONFIG_SCHEMA_VERSION = 2;
 const REMOTE_MCP_OAUTH_WRITE_SCHEMA_VERSION = 3;
@@ -4544,7 +4544,7 @@ const planCompanyPrivateSkillCreate = async (origin, rawInput, { signal, draftWo
     origin,
     operation: draftWorkflow ? "create_draft" : "create",
     applyBase,
-    settingsUrl: new URL(context.settingsPath, `${origin}/`).href,
+    settingsUrl: new URL(context.settingsPath, `${fippoServiceOrigin(origin)}/`).href,
     summary: {
       operation: "create",
       company: { id: context.company.id, slug: context.company.slug },
@@ -4640,7 +4640,7 @@ const planCompanyPrivateSkillRelease = async (origin, rawInput, { signal, draftW
     origin,
     operation: draftWorkflow ? "save_draft" : "publish",
     applyBase,
-    settingsUrl: new URL(context.settingsPath, `${origin}/`).href,
+    settingsUrl: new URL(context.settingsPath, `${fippoServiceOrigin(origin)}/`).href,
     summary: {
       operation: "publish",
       company: { id: context.company.id, slug: context.company.slug },
@@ -4767,7 +4767,7 @@ const applyCompanyPrivateSkillPlan = async (
     skillId: result.skillId,
     releaseId: result.releaseId,
     publicationId: result.publicationId,
-    settingsUrl: new URL(result.settingsPath, `${origin}/`).href,
+    settingsUrl: new URL(result.settingsPath, `${fippoServiceOrigin(origin)}/`).href,
     ...(operation === "create"
       ? {
           installed: result.installed === true,
@@ -5669,7 +5669,7 @@ const buildWorkspaceActionResult = value => {
  * five-result search pays for one compact continuation instead of five copies.
  * Field mappings name only values already returned by the trusted local host.
  */
-export const attachLocalContextNextCall = (providerResult, rawArguments, origin = "https://trelio.ru") => {
+export const attachLocalContextNextCall = (providerResult, rawArguments, origin = DEFAULT_ORIGIN) => {
   if (
     !providerResult
     || typeof providerResult !== "object"
@@ -9768,7 +9768,7 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
     const fippoOnly = publicProfile?.id?.startsWith("fippo_");
     const legacyVault = fippoOnly ? null : nativeVault(true);
     const fippoVault = nativeVault(false);
-    const readScopes = async (signal, issuer = ORIGIN) => {
+    const readScopes = async (signal, issuer) => {
       if (scopes) return scopes;
       const response = await readRemoteMcpOAuthMetadata(`${issuer}/.well-known/oauth-authorization-server`, {
         httpJson, signal, resolveEndpoint: resolveFixedTrelioEndpoint,
@@ -9796,7 +9796,9 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
       }
       if (!isCodex && !scopes) {
         onStage?.("oauth_metadata");
-        await readScopes(signal, fippoOnly ? "https://fippo.to" : ORIGIN);
+        // До чтения хранилища нужен общий каталог прав для отпечатка
+        // профиля. Он доступен на Fippo даже без DNS прежнего издателя.
+        await readScopes(signal, FIPPO_SERVICE_ORIGIN);
       }
       throwIfAborted(signal);
       onStage?.("credential_store");

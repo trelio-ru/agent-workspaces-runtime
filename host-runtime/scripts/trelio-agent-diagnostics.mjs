@@ -1,3 +1,4 @@
+import { fippoServiceOrigin } from "./trelio-public-service-diagnostic.mjs";
 import { randomUUID } from "node:crypto";
 import contract from "./trelio-agent-diagnostics-contract.json" with { type: "json" };
 import { getPluginVersion, getHostRuntimeVersion } from "./trelio-component-versions.mjs";
@@ -29,7 +30,7 @@ export const sendAgentDiagnosticBatch = async (origin, events, {
   const token = await readToken(origin, { signal });
   signal?.throwIfAborted();
   if (!token) return;
-  const response = await fetchImpl(new URL("/api/agent-workspaces/diagnostics/errors", origin), {
+  const response = await fetchImpl(new URL("/api/agent-workspaces/diagnostics/errors", fippoServiceOrigin(origin)), {
     method: "POST", redirect: "error", signal,
     headers: { authorization: "Bearer " + token, "content-type": "application/json" },
     body: JSON.stringify({ schemaVersion: 1, events }),

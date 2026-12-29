@@ -8,6 +8,7 @@
  * call has been authored by the model. The private key never enters chat,
  * tool output, MCP arguments, Workspace or backend storage.
  */
+import { DESKTOP_PROFILE_ORIGIN } from "./trelio-public-service-diagnostic.mjs";
 import crypto from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { normalizeRuntimeChatId, saveRuntimeChatBinding, runtimeChatBindingPath, saveNativeCodexBridge } from "./trelio-runtime-chat-binding.mjs";
@@ -17,7 +18,7 @@ import { writeDiagnosticJournal } from "./trelio-diagnostic-journal.mjs";
 
 // Runs after the private scope is closed, including ACL/DPAPI startup failures.
 // No network, token read, state recovery or second private helper is allowed.
-export const recordRuntimeHookDiagnostic = async (event, code, { write = writeDiagnosticJournal, origin = process.env.TRELIO_WORKSPACE_ORIGIN || "https://trelio.ru", effortUnavailable = false } = {}) => {
+export const recordRuntimeHookDiagnostic = async (event, code, { write = writeDiagnosticJournal, origin = process.env.TRELIO_WORKSPACE_ORIGIN || DESKTOP_PROFILE_ORIGIN, effortUnavailable = false } = {}) => {
   let timer;
   try {
     const normalizedOrigin = new URL(origin).origin;
@@ -475,7 +476,7 @@ const removeStaleRuntimeState = async (filePath, nowMilliseconds) => {
     // The companion contains only an exact chat UUID, but shares the original
     // session lifetime. Its filename is derived without scanning other chats.
     const binding = runtimeChatBindingPath({ configDirectory: path.dirname(path.dirname(filePath)),
-      origin: process.env.TRELIO_WORKSPACE_ORIGIN || "https://trelio.ru", runtimeSessionId: state.runtimeSessionId });
+      origin: process.env.TRELIO_WORKSPACE_ORIGIN || DESKTOP_PROFILE_ORIGIN, runtimeSessionId: state.runtimeSessionId });
     if (binding) await fs.rm(binding, { force: true });
     const proofBinding = runtimeProofBindingPath({ configDirectory: path.dirname(path.dirname(filePath)),
       runtimeSessionId: state.runtimeSessionId });
@@ -902,8 +903,8 @@ const runPreToolUse = async (hookInput, emit = emitHookOutput, { shareBridgeSess
   if (identity.status === "invalid") throw new TrelioHookToolIdentityError(identity.reason);
   if (identity.status === "unrelated") return;
   const toolName = identity.toolName;
-  const origin = nativeRuntimeObservation.getStore() ? "https://trelio.ru"
-    : process.env.TRELIO_WORKSPACE_ORIGIN || "https://trelio.ru";
+  const origin = nativeRuntimeObservation.getStore() ? DESKTOP_PROFILE_ORIGIN
+    : process.env.TRELIO_WORKSPACE_ORIGIN || DESKTOP_PROFILE_ORIGIN;
   let toolInput = resolveToolInput(hookInput);
   if (identity.status === "local") {
     toolInput = await recoverLocalContinuationArguments({ hookInput, input: toolInput, signal: runtimeHookSignal() });
@@ -1137,7 +1138,7 @@ const prepareObservedRuntimeToolArguments = async ({
 const runSessionStart = async (hookInput) => {
   const clientSessionId = resolveRuntimeClientSessionId(hookInput);
   if (!clientSessionId) return;
-  const origin = process.env.TRELIO_WORKSPACE_ORIGIN || "https://trelio.ru";
+  const origin = process.env.TRELIO_WORKSPACE_ORIGIN || DESKTOP_PROFILE_ORIGIN;
   const filePath = await statePathFor(clientSessionId, origin);
   const source = typeof hookInput.source === "string" ? hookInput.source : "startup";
   let stateToEnd = null;
@@ -1200,7 +1201,7 @@ const runSessionStart = async (hookInput) => {
 const runSessionEnd = async (hookInput) => {
   const clientSessionId = resolveRuntimeClientSessionId(hookInput);
   if (!clientSessionId) return;
-  const origin = process.env.TRELIO_WORKSPACE_ORIGIN || "https://trelio.ru";
+  const origin = process.env.TRELIO_WORKSPACE_ORIGIN || DESKTOP_PROFILE_ORIGIN;
   const filePath = await statePathFor(clientSessionId, origin);
   const state = await readRuntimeState(filePath);
   // Local key removal is the privacy boundary and must complete before a slow

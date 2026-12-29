@@ -326,8 +326,8 @@ test("a fresh DeepSeek connection uses Fippo, reuses its grant and never retries
       read: async (_origin, identity) => grants.get(identity.remoteMcp.configFingerprint) ?? null,
       write: async (_origin, identity, value) => { grants.set(identity.remoteMcp.configFingerprint, value); },
     },
-    httpJson: async url => { assert.equal(url, "https://trelio.ru/.well-known/oauth-authorization-server");
-      return { body: { issuer: "https://trelio.ru", scopes_supported: ["mcp:read"] } }; },
+    httpJson: async url => { assert.equal(url, "https://fippo.to/.well-known/oauth-authorization-server");
+      return { body: { issuer: "https://fippo.to", scopes_supported: ["mcp:read"] } }; },
     connectOAuth: async (config, options) => {
       logins++; assert.equal(config.endpoint, "https://fippo.to/mcp");
       assert.equal(options.resource, config.endpoint);
@@ -361,7 +361,7 @@ test("a fresh DeepSeek connection uses Fippo, reuses its grant and never retries
 // real HTTP fixture below still exercises the production response classifier.
 const syntheticConnection = httpRequest => createHarnessConnection({
   httpRequest,
-  httpJson: async () => ({ body: { issuer: "https://trelio.ru", scopes_supported: ["mcp:read"] } }),
+  httpJson: async () => ({ body: { issuer: "https://fippo.to", scopes_supported: ["mcp:read"] } }),
   vault: { read: async () => ({ accessToken: "synthetic-native-token", expiresAt: Date.now() + 60_000 }),
     write: async () => assert.fail("session recovery must not replace OAuth") },
   connectOAuth: async () => assert.fail("session recovery must not open OAuth"),

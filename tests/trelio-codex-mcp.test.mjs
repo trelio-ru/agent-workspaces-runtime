@@ -470,7 +470,7 @@ test("other native profiles bind every request to their own current grant and sh
   t.after(() => rm(root, { recursive: true, force: true }));
   for (const nativeClient of ["claude-code", "cursor", "antigravity", "generic", "kimi-work", "multitool",
     "mimo-desktop", "minimax-code", "opencode-desktop", "deepseek-harness"]) {
-    const issuer = nativeClient === "opencode-desktop" ? "https://fippo.to" : "https://trelio.ru";
+    const issuer = "https://fippo.to";
     const grant = accessToken => ({ issuer, accessToken, expiresAt: Date.now() + 60_000 });
     let current = grant("first"), opens = 0, verified = 0;
     const sessions = new Map();
@@ -2464,7 +2464,7 @@ test("desktop OAuth transport preserves an exact form request on the original SS
   const handler = createDesktopOAuthMcpHandler("claude-code", {
     connect: clientCapabilities => createHarnessConnection({ nativeClient: "claude-code", clientCapabilities,
       vault: { read: async () => ({ accessToken: "fixture-bearer", expiresAt: Date.now() + 10_000 }) },
-      httpJson: async () => ({ body: { issuer: "https://trelio.ru", scopes_supported: ["mcp:read"] } }),
+      httpJson: async () => ({ body: { issuer: "https://fippo.to", scopes_supported: ["mcp:read"] } }),
       httpRequest: (request, options) => {
         if (request.payload.method === "tools/call") httpBudgets.push(options.timeoutMs);
         return remoteMcpHttpRequest(request, { ...options,

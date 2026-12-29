@@ -15,7 +15,7 @@ import { readUnfiledResponseContext } from "./trelio-unfiled-context.mjs";
  * fallback на Linux) и отправляет на сервер только candidate bundle текущего
  * Run.
  */
-import { diagnosePublicTrelioService } from "./trelio-public-service-diagnostic.mjs";
+import { DESKTOP_PROFILE_ORIGIN, FIPPO_SERVICE_ORIGIN, diagnosePublicTrelioService, fippoServiceOrigin } from "./trelio-public-service-diagnostic.mjs";
 import { buildTrelioBootstrapVerification } from "./trelio-installation-diagnostic.mjs";
 import { writeFinishProgress } from "./trelio-workspace-finish-progress.mjs";
 
@@ -409,8 +409,8 @@ const CLOUD_GRANT_ID = WORKSPACE_CLIENT_PROFILE?.startsWith("cloud-") ? WORKSPAC
 // approval. Only that exact production origin can replace the legacy
 // default, never a hostname supplied by a tool call. Existing clients and
 // cloud invocations without the selector retain their current credentials.
-const DEFAULT_ORIGIN = CLOUD_GRANT_ID && process.env.TRELIO_ORIGIN === "https://fippo.to"
-  ? "https://fippo.to" : "https://trelio.ru";
+const DEFAULT_ORIGIN = CLOUD_GRANT_ID && process.env.TRELIO_ORIGIN === FIPPO_SERVICE_ORIGIN
+  ? FIPPO_SERVICE_ORIGIN : DESKTOP_PROFILE_ORIGIN;
 export const workspaceBridgeClientEnvironment = () => WORKSPACE_CLIENT_PROFILE
   ? { TRELIO_WORKSPACE_CLIENT_PROFILE: WORKSPACE_CLIENT_PROFILE } : {};
 export const workspaceBridgeCredentialAccount = (origin, environment) => {
@@ -2079,7 +2079,9 @@ export const request = async (origin, token, pathname, options = {}) => {
     const profile = currentWorkspaceExecutionProfile();
     prepared = profile
       ? await profile.prepareRequest({ origin, token, pathname, options: fetchOptions, buildHeaders: buildBridgeRequestHeaders })
-      : { url: new URL(pathname, origin + "/"), headers: buildBridgeRequestHeaders(token, fetchOptions.headers || {}), options: {} };
+      // Адрес выбираем до единственной отправки. Ошибка сети не разрешает
+      // повторять операцию с токеном на запасном домене загрузчика.
+      : { url: new URL(pathname, fippoServiceOrigin(origin) + "/"), headers: buildBridgeRequestHeaders(token, fetchOptions.headers || {}), options: {} };
   } catch (error) {
     // Admission may refuse a closed pass before any HTTP request exists.
     // Stop the transfer clock but preserve the exact refusal for the caller.
@@ -7366,14 +7368,14 @@ export const waitForCompanyDeviceSelfEnrollment = async ({
   // Личный ключ остаётся на доверенном устройстве пользователя. Ссылка
   // содержит только публичный идентификатор и отпечаток. Повторный setup
   // использует сохранённую пару и заново проверяет envelope и текущую эпоху.
-  if (CLOUD_GRANT_ID) throw new CloudDeviceApprovalRequired(new URL(path, origin).href, runtime.device.fingerprint);
+  if (CLOUD_GRANT_ID) throw new CloudDeviceApprovalRequired(new URL(path, fippoServiceOrigin(origin)).href, runtime.device.fingerprint);
   const deadline = Date.now() + timeoutMs;
   const timeoutError = new Error("Подключение не подтверждено в Fippo. Подтвердите его в браузере и повторите настройку.");
   const controller = new AbortController();
   const deadlineTimer = setTimeout(() => controller.abort(timeoutError), timeoutMs);
   const enrollmentSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
   try {
-    await openBrowserFn(new URL(path, origin).href, { signal: enrollmentSignal });
+    await openBrowserFn(new URL(path, fippoServiceOrigin(origin)).href, { signal: enrollmentSignal });
     while (Date.now() < deadline) {
       enrollmentSignal.throwIfAborted();
       const current = await readRuntime({ signal: enrollmentSignal });
@@ -7421,7 +7423,7 @@ const receiveDotBrowserDevice = async ({ origin, token, runtime, paths, signal }
   const digest = value => crypto.createHash("sha256").update(canonicalJson(value)).digest("hex");
   const slot = digest({ companyId: company.id, userId: viewer.userId, grantId: CLOUD_GRANT_ID, suite });
   const file = path.join(paths.companyDirectory, "dot-recipient.json");
-  const url = new URL("/" + encodeURIComponent(company.slug) + "/?dotDevice=1", origin).href;
+  const url = new URL("/" + encodeURIComponent(company.slug) + "/?dotDevice=1", fippoServiceOrigin(origin)).href;
   const post = async (action, data) => readJsonResponse(await request(
     origin, token, "/api/agent-workspaces/encryption/dot-browser/" + action, {
       method: "POST", signal, headers: { "content-type": "application/json" },
@@ -7587,7 +7589,7 @@ export const ensureCompanyEncryptionContext = async ({
       });
     } else throw new Error(
       `Устройство ${device.fingerprint} зарегистрировано, но ещё не получило доступ. `
-      + `Владелец компании должен открыть ${origin}/${runtime.company.slug}/settings/encryption/ `
+      + `Владелец компании должен открыть ${fippoServiceOrigin(origin)}/${runtime.company.slug}/settings/encryption/ `
       + "и нажать «Выдать доступ» у этого Agent Workspaces device, затем команду можно повторить.",
     );
   }
@@ -12232,7 +12234,7 @@ const authorizeAndCacheRunWorkspaceObject = async ({ origin, token, runId, point
   await response.body?.cancel();
   if (response.status !== 302 || !location) throw new Error("Fippo не подтвердил доступ к файлу текущего Run.");
   return ensureCachedWorkspaceObject({ pointer, fetchResponse: async () => {
-    const object = await fetchBridgeBinaryUrl(new URL(location, origin + "/"), { redirect: "follow" });
+    const object = await fetchBridgeBinaryUrl(new URL(location, fippoServiceOrigin(origin) + "/"), { redirect: "follow" });
     if (!object.ok) throw new TrelioApiError(object.status, await object.text());
     return object;
   } });
@@ -16671,7 +16673,7 @@ const fetchRunContextObject = async (
   const cached = await ensureCachedWorkspaceObject({
     pointer,
     fetchResponse: async () => {
-      const response = await fetchBridgeBinaryUrl(new URL(authorization.url, workspaceOrigin + "/"), { redirect: "follow" });
+      const response = await fetchBridgeBinaryUrl(new URL(authorization.url, fippoServiceOrigin(workspaceOrigin) + "/"), { redirect: "follow" });
 
       if (!response.ok) {
         throw new TrelioApiError(response.status, await response.text());
@@ -22432,9 +22434,9 @@ const printHelp = () => {
   process.stdout.write("  trelio-workspace mimo install\n");
   process.stdout.write("  trelio-workspace minimax install\n");
   process.stdout.write("  node fippo.mjs bridge opencode install\n");
-  process.stdout.write("  trelio-workspace login [--origin https://trelio.ru]\n");
-  process.stdout.write("  trelio-workspace encryption setup --company SLUG [--json] [--origin https://trelio.ru]\n");
-  process.stdout.write("  trelio-workspace inspect --workspace UUID [--origin https://trelio.ru]\n");
+  process.stdout.write("  trelio-workspace login [--origin URL]\n");
+  process.stdout.write("  trelio-workspace encryption setup --company SLUG [--json] [--origin URL]\n");
+  process.stdout.write("  trelio-workspace inspect --workspace UUID [--origin URL]\n");
   process.stdout.write("  trelio-workspace open --workspace UUID [--run UUID] [--dir PATH]\n");
   process.stdout.write("  trelio-workspace status\n");
   process.stdout.write("  trelio-workspace heartbeat\n");

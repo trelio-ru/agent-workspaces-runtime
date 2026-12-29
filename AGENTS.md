@@ -164,7 +164,8 @@ publication tooling также остаются вне этого публичн
   original bridge. The server verifies that session before creating a request.
   Other failures report the actual stage and reviewed diagnostics without replay.
   All desktop clients open and return to the Fippo work site on `fippo.to` for
-  the production aliases. Keep both challenge requests on the original paired API origin.
+  the production aliases. Keep both challenge requests on the same paired
+  bridge and resolve its service address once per request as described below.
   The wizard shows the browser action until confirmation succeeds. Link additional
   browser profiles from Fippo’s «Работа с агентом» section.
   The opener reports preparation. An exact native chat checks one App receipt;
@@ -2490,8 +2491,14 @@ namespace команд и URI карточек доступны старым к�
   Изменение runtime само по себе не требует plugin release.
   Переход на standalone MCP принимает bundled main entry только из официального
   Git marketplace и сверяет уже установленный native профиль.
-- Встроенный OAuth/MCP к фиксированному `https://trelio.ru` использует ответ
-  системного DNS, включая VPN Fake IP, и проверяет TLS для исходного hostname.
+- Desktop bridge, диагностика запуска, каталог прав для первичного поиска
+  подключения и ссылки Fippo используют `https://fippo.to`. Для сетевого
+  адреса bridge применяй `fippoServiceOrigin`. Сохраняй идентификатор
+  профиля для связки ключей, устройства и открытых папок. Не меняй адрес
+  зашифрованного контура или отдельной установки и не повторяй запросы с
+  токеном на резервном домене. Выданные OAuth сохраняют issuer и audience.
+- Встроенный OAuth/MCP использует ответ системного DNS, включая VPN Fake IP,
+  и проверяет TLS для исходного hostname.
   Remote MCP из декларации навыка сохраняет проверку публичных адресов.
 - Local tools/list скрывает owner/admin-only private-skill management по свежему
   content-free backend каталогу; отдельный `companySkillAuthoring` открывает

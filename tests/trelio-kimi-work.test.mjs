@@ -28,8 +28,8 @@ test("all fixed native profiles negotiate gzip only for catalog reads", async ()
   for (const nativeClient of ["codex", "kimi-work", "multitool", "mimo-desktop", "minimax-code", "opencode-desktop", "deepseek-harness"]) {
     const methods = [];
     const connection = createHarnessConnection({ nativeClient, httpJson: async url => {
-      // No legacy metadata probe or legacy grant exists for OpenCode.
-      const issuer = nativeClient === "opencode-desktop" ? "https://fippo.to" : origin;
+      // Ни один профиль не зависит от DNS старого издателя для загрузки списка прав.
+      const issuer = "https://fippo.to";
       assert.equal(url, issuer + "/.well-known/oauth-authorization-server");
       return { body: { ...metadata, issuer } };
     },
@@ -656,7 +656,7 @@ test("Kimi native search survives 120 seconds while unrelated calls keep their p
   });
   const connection = createHarnessConnection({
     nativeClient: "kimi-work",
-    httpJson: async () => ({ body: metadata }),
+    httpJson: async () => ({ body: { ...metadata, issuer: "https://fippo.to" } }),
     vault: { read: async () => ({ accessToken: "synthetic-token", expiresAt: Date.now() + 120_000 }) },
     // Replace DNS/endpoint in the test only. Exercise the real HTTP timer and
     // response parser with the options selected by the production connection.

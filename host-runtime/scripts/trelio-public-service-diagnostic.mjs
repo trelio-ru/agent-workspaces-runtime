@@ -1,5 +1,15 @@
 import { setTimeout as sleep } from "node:timers/promises";
 
+// Идентификатор профиля уже входит в имена записей связки ключей, привязки
+// чатов и локальные подписи. Его смена потеряла бы доступ к подключённому
+// устройству. Только при построении адреса сервиса отделяем его от сети.
+export const DESKTOP_PROFILE_ORIGIN = "https://trelio.ru";
+export const FIPPO_SERVICE_ORIGIN = "https://fippo.to";
+// Точное совпадение сохраняет отдельные установки и зашифрованный контур.
+// Не применять к OAuth issuer, audience или полученным подписанным URL.
+export const fippoServiceOrigin = origin =>
+  origin === DESKTOP_PROFILE_ORIGIN || origin === DESKTOP_PROFILE_ORIGIN + "/" ? FIPPO_SERVICE_ORIGIN : origin;
+
 // These anonymous, read-only routes exercise the same public origin as MCP
 // discovery. Never use the authenticated bridge request helper here: server
 // availability must remain observable when OAuth or model tools are absent.
@@ -42,7 +52,7 @@ export const diagnosePublicTrelioService = async (origin, {
   wait = (delay, options) => sleep(delay, undefined, options),
 } = {}) => {
   let base;
-  try { base = new URL(origin); } catch {
+  try { base = new URL(fippoServiceOrigin(origin)); } catch {
     return { state: "not_checked", reasonCode: "PUBLIC_SERVICE_ORIGIN_UNSUPPORTED", attempts: [] };
   }
   // The origin is host configuration, never a model-supplied diagnostic URL.
@@ -67,7 +77,11 @@ export const diagnosePublicTrelioService = async (origin, {
       const requestSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
       let response;
       try {
-        response = await fetchImpl(new URL(endpoint.path, base), {
+        // У основного адреса Fippo документ без суффикса /mcp описывает
+        // новый вход. Документ с суффиксом также обслуживает пилотные выдачи.
+        const path = base.origin === FIPPO_SERVICE_ORIGIN && endpoint.name === "protected_resource"
+          ? "/.well-known/oauth-protected-resource" : endpoint.path;
+        response = await fetchImpl(new URL(path, base), {
           method: "GET", redirect: "manual", credentials: "omit", cache: "no-store",
           headers: { accept: "application/json" }, signal: requestSignal,
         });

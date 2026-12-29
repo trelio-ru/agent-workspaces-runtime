@@ -5,6 +5,7 @@
  */
 import { spawn } from 'node:child_process';
 import { get } from 'node:https';
+import { FIPPO_SERVICE_ORIGIN } from './trelio-public-service-diagnostic.mjs';
 import os from 'node:os';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { PRIVATE_PROCESS_TIMEOUT_MILLISECONDS, PRIVATE_PROCESS_STARTUP_TIMEOUT_MILLISECONDS } from './trelio-hook-private-session.mjs';
@@ -111,7 +112,7 @@ export const probePublicHttps = ({ timeoutMs = WINDOWS_HTTPS_BUDGET_MS, signal, 
   try {
     // Fixed public endpoint, no inherited API client, headers or redirect
     // following. A response establishes reachability, never OAuth/MCP access.
-    request = requestHttps('https://trelio.ru/api/health', { agent: false }, (response) => {
+    request = requestHttps(FIPPO_SERVICE_ORIGIN + '/api/health', { agent: false }, (response) => {
       if (!finished) {
         result.status = 'http_response'; result.httpStatus = response.statusCode;
         finish();

@@ -8522,7 +8522,7 @@ const verifyEncryptedSecretApiRouting = async (dedicatedDataPlane) => {
     await writeFile(preloadPath, `
       import { registerHooks } from "node:module";
       const destinations = new Map(${JSON.stringify([
-        [origin, `http://127.0.0.1:${address.port}`],
+        ["https://fippo.to", `http://127.0.0.1:${address.port}`],
         [dataPlaneOrigin, `http://127.0.0.1:${dataPlaneAddress.port}`],
       ])});
       const originalFetch = globalThis.fetch;

@@ -1,3 +1,4 @@
+import { DESKTOP_PROFILE_ORIGIN, FIPPO_SERVICE_ORIGIN } from "./trelio-public-service-diagnostic.mjs";
 import { sliceUtf16CodePoints } from "./trelio-context-search-matching.mjs";
 /**
  * Shared browser-session runtime for signed Agent Skills.
@@ -1033,7 +1034,7 @@ const sanitizedOutput = (value) => {
 };
 
 const vendor = 'https://registry.npmjs.org';
-const mirror = 'https://trelio.ru/media/dependency-artifacts';
+const mirror = FIPPO_SERVICE_ORIGIN + '/media/dependency-artifacts';
 const transportCodes = new Set(['ECONNREFUSED', 'ECONNRESET', 'EAI_AGAIN', 'ENETUNREACH',
   'ENOTFOUND', 'ETIMEDOUT', 'EHOSTUNREACH', 'E408', 'E429', 'E500', 'E502', 'E503', 'E504']);
 
@@ -1547,7 +1548,7 @@ export function parseBrowserMailHandle(value) {
 export function browserMailActor(env = process.env) {
   let account;
   try { account = JSON.parse(env.TRELIO_SKILL_ACCOUNT_JSON || 'null'); } catch { mailFail('authentication_mail_scope'); }
-  const value = { origin: new URL(env.TRELIO_ORIGIN || 'https://trelio.ru').origin,
+  const value = { origin: new URL(env.TRELIO_ORIGIN || DESKTOP_PROFILE_ORIGIN).origin,
     skillId: env.TRELIO_SKILL_ID, accountId: account?.id,
     companyId: env.TRELIO_SKILL_COMPANY_ID, memberId: env.TRELIO_SKILL_MEMBER_ID };
   if (!value.origin.startsWith('https://') || !mailText(value.skillId, 120) || !mailUuid.test(value.accountId)
@@ -1769,7 +1770,7 @@ export async function relayBrowserMail(message, { env = process.env } = {}) {
  * remains authoritative after a crash or expired lock reclamation.
  */
 export async function acquireBrowserMailLock({ mailSkillId, mailAccountId, browserScope, expiresAt,
-  origin = 'https://trelio.ru', directory, now = Date.now }) {
+  origin = DESKTOP_PROFILE_ORIGIN, directory, now = Date.now }) {
   const { resolveWorkspaceBridgeConfigDirectory, readPrivateJsonFile, writePrivateJsonFile } = await import('./trelio-workspace.mjs');
   const { prepareVisualPrivateDirectory } = await import('./trelio-visual-bootstrap.mjs');
   directory ??= resolveWorkspaceBridgeConfigDirectory();

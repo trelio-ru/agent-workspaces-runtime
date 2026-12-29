@@ -1,3 +1,4 @@
+import { fippoServiceOrigin } from "./trelio-public-service-diagnostic.mjs";
 import contract from "./trelio-agent-diagnostics-contract.json" with { type: "json" };
 import { setTimeout as sleep } from "node:timers/promises";
 import { readExistingBridgeSessionToken } from "./trelio-workspace.mjs";
@@ -116,7 +117,7 @@ export const createObservationTransport = ({ fetchImpl = fetch, readToken = read
     if (capabilities?.expires <= Date.now()) capabilities = undefined;
     if (!capabilities) {
       context.stage = "capabilities_headers";
-      const response = await fetchImpl(new URL("/api/agent-workspaces/diagnostics/capabilities", origin), {
+      const response = await fetchImpl(new URL("/api/agent-workspaces/diagnostics/capabilities", fippoServiceOrigin(origin)), {
         method: "GET", headers, redirect: "error", signal,
       });
       if (response.status === 404 || response.status === 405) {
@@ -232,7 +233,7 @@ export const createObservationTransport = ({ fetchImpl = fetch, readToken = read
     }
     signal?.throwIfAborted();
     context.stage = selected.version === 1 ? "legacy_headers" : "observations_headers"; context.httpStatus = 0;
-    const response = await fetchImpl(new URL("/api/agent-workspaces/diagnostics/" + endpoint, origin), {
+    const response = await fetchImpl(new URL("/api/agent-workspaces/diagnostics/" + endpoint, fippoServiceOrigin(origin)), {
       method: "POST", headers, redirect: "error", signal, body: JSON.stringify(payload),
     });
     context.stage = selected.version === 1 ? "legacy_body" : "observations_body";

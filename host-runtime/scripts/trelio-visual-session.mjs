@@ -1,3 +1,4 @@
+import { DESKTOP_PROFILE_ORIGIN } from "./trelio-public-service-diagnostic.mjs";
 import { request as requestLoopback } from "node:http";
 import { normalizeBusinessFieldPolicy, normalizeLinkedItemPolicy, normalizeVisualReferenceRoutes, validBusinessFieldChecks, validExpectedDocumentUrl } from './trelio-browser-text.mjs';
 import { collectCredentialThroughLoopback } from './trelio-remote-mcp.mjs';
@@ -254,7 +255,7 @@ export function visualSessionBinding(env = process.env) {
   const executionOwner = browserExecutionOwner(env) || (account && storageProfile && currentProfile !== storageProfile
     ? hash(['visual-client/v1', currentProfile]) : null);
   const binding = {
-    origin: new URL(env.TRELIO_ORIGIN || 'https://trelio.ru').origin,
+    origin: new URL(env.TRELIO_ORIGIN || DESKTOP_PROFILE_ORIGIN).origin,
     skillId: env.TRELIO_SKILL_ID,
     ...(guestProfile ? { guestProfile: true } : { accountId: account?.id }),
     companyId: env.TRELIO_SKILL_COMPANY_ID,
@@ -1436,7 +1437,7 @@ export async function configureVisualAuthentication({ store, definition, signal,
   const fingerprint = visualAuthenticationFingerprint(definition);
   const uses = field => definition.steps.some(step => step.fields && Object.hasOwn(step.fields, field));
   const field = (name, label, help) => ({ name, label, type: name === 'login' ? 'text' : 'password', maxLength: 4096, required: name !== 'totp', ...(help ? { help } : {}) });
-  await collectCredentialThroughLoopback('https://trelio.ru', {}, {
+  await collectCredentialThroughLoopback(DESKTOP_PROFILE_ORIGIN, {}, {
     signal, ...(openBrowserFn ? { openBrowserFn } : {}), ...(handoffTimeoutMs ? { handoffTimeoutMs } : {}), ...(setupTimeoutMs ? { setupTimeoutMs } : {}), allowCancel: true,
     renderForm: ({ nonce, errorMessage }) => renderLocalFormPage({
       title: 'Данные входа',
