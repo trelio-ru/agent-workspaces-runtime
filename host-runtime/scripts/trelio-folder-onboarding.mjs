@@ -542,63 +542,76 @@ export function isMultiToolBoundSkillAction(input) {
     && input.parameters.arguments?.[0] === "skill" && input.parameters.arguments[1] === "run";
 }
 
-export function multiToolSkillCallDigest(receipt, input) {
-  // MultiTool's native wrapper and the MCP SDK can reorder object keys.
-  // Sort keys at every level while retaining the order of provider argv.
-  const canonical = JSON.stringify(input, (_key, value) =>
-    value !== null && typeof value === "object" && !Array.isArray(value)
-      ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]))
-      : value);
-  return createHash("sha256").update(receipt).update("\0").update(canonical).digest("hex");
-}
-
-export function isMultiToolProjectDirectory(value, platform = process.platform) {
-  // Match the native launch-folder API. A Windows client must supply a drive
-  // letter so '/folder' cannot silently resolve against the current drive.
-  return typeof value === "string" && value.length <= 4096 && !/[\u0000-\u001f\u007f]/u.test(value)
-    && (platform === "win32" ? /^[A-Za-z]:[\\/].+/u : /^\/.+/u).test(value);
-}
-
-async function issueMultiToolSkillCallReceipt(directory, folder, sessionID, args, chat) {
-  if (typeof sessionID !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/u.test(sessionID)) {
-    throw new Error("TRELIO_MULTITOOL_CHAT_REQUIRED");
+// The folder entry is bundled with its private helpers. A bundler may rename
+// any of their Node imports, but Function#toString carries only the function
+// body into MultiTool, without its module scope. Keep the protocol in one
+// closure with explicit dependencies so the two processes compute identical
+// receipts regardless of the names chosen for imports during packaging.
+function multiToolReceiptProtocol({ createHash, randomUUID, fs, path, receiptTtlMs }) {
+  function multiToolSkillCallDigest(receipt, input) {
+    // MultiTool's native wrapper and the MCP SDK can reorder object keys.
+    // Sort keys at every level while retaining the order of provider argv.
+    const canonical = JSON.stringify(input, (_key, value) =>
+      value !== null && typeof value === "object" && !Array.isArray(value)
+        ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]))
+        : value);
+    return createHash("sha256").update(receipt).update("\0").update(canonical).digest("hex");
   }
-  // The signed loader supplies a canonical directory with owner-only access.
-  // On Windows newly created files inherit its DACL. The extension cannot
-  // use POSIX uid/mode there, so recheck the pinned path before creating a
-  // receipt. The MCP consumer revalidates the private directory and file.
-  const stat = await fs.lstat(directory);
-  if (!stat.isDirectory() || stat.isSymbolicLink() || (process.platform === "win32"
-    ? await fs.realpath(directory) !== directory
-    : stat.uid !== process.getuid() || (stat.mode & 0o777) !== 0o700)) {
-    throw new Error("TRELIO_MULTITOOL_CHAT_STORAGE_UNSAFE");
+
+  function isMultiToolProjectDirectory(value, platform = process.platform) {
+    // Match the native launch-folder API. A Windows client must supply a drive
+    // letter so '/folder' cannot silently resolve against the current drive.
+    return typeof value === "string" && value.length <= 4096 && !/[\u0000-\u001f\u007f]/u.test(value)
+      && (platform === "win32" ? /^[A-Za-z]:[\\/].+/u : /^\/.+/u).test(value);
   }
-  const receipt = randomUUID();
-  const file = path.join(directory, receipt);
-  const owner = createHash("sha256").update(JSON.stringify(["multitool", folder, sessionID])).digest("hex");
-  await fs.writeFile(file, JSON.stringify({ owner, ...(chat ? { chat } : {}),
-    digest: multiToolSkillCallDigest(receipt, args), issuedAt: Date.now() }),
-    { flag: "wx", mode: 0o600 });
-  // A blocked/cancelled native call might never reach the MCP host. Normal
-  // calls consume their receipt immediately, and this timer retains no input.
-  setTimeout(() => { void fs.rm(file, { force: true }).catch(() => {}); }, MULTITOOL_SKILL_RECEIPT_TTL_MS).unref();
-  return receipt;
+
+  async function issueMultiToolSkillCallReceipt(directory, folder, sessionID, args, chat) {
+    if (typeof sessionID !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/u.test(sessionID)) {
+      throw new Error("TRELIO_MULTITOOL_CHAT_REQUIRED");
+    }
+    // The signed loader supplies a canonical directory with owner-only access.
+    // On Windows newly created files inherit its DACL. The extension cannot
+    // use POSIX uid/mode there, so recheck the pinned path before creating a
+    // receipt. The MCP consumer revalidates the private directory and file.
+    const stat = await fs.lstat(directory);
+    if (!stat.isDirectory() || stat.isSymbolicLink() || (process.platform === "win32"
+      ? await fs.realpath(directory) !== directory
+      : stat.uid !== process.getuid() || (stat.mode & 0o777) !== 0o700)) {
+      throw new Error("TRELIO_MULTITOOL_CHAT_STORAGE_UNSAFE");
+    }
+    const receipt = randomUUID();
+    const file = path.join(directory, receipt);
+    const owner = createHash("sha256").update(JSON.stringify(["multitool", folder, sessionID])).digest("hex");
+    await fs.writeFile(file, JSON.stringify({ owner, ...(chat ? { chat } : {}),
+      digest: multiToolSkillCallDigest(receipt, args), issuedAt: Date.now() }),
+      { flag: "wx", mode: 0o600 });
+    // A blocked/cancelled native call might never reach the MCP host. Normal
+    // calls consume their receipt immediately, and this timer retains no input.
+    setTimeout(() => { void fs.rm(file, { force: true }).catch(() => {}); }, receiptTtlMs).unref();
+    return receipt;
+  }
+
+  async function attestMultiToolChatOpen(directory, folder, session, sessionID, scope, args, watch = false) {
+    // The desktop SDK owns both values; neither the model nor the Run checkout
+    // chooses a directory to open in the user's browser.
+    if (typeof sessionID !== "string" || session?.id !== sessionID || session.parentID
+      || (watch && session.time?.archived != null) || !/^ses_[A-Za-z0-9]{1,87}$/u.test(sessionID)
+      || !isMultiToolProjectDirectory(session.directory) || await fs.realpath(session.directory) !== folder) return null;
+    return issueMultiToolSkillCallReceipt(directory, folder, sessionID, args, {
+      sessionId: sessionID, directory: watch ? folder : session.directory, scope,
+      // Use only the title observed alongside this exact root session.
+      // It stays inside the private one-use receipt, outside MCP arguments.
+      ...(!watch && typeof session.title === "string" && session.title.trim() && session.title.trim().length <= 500
+        ? { title: session.title.trim() } : {}),
+    });
+  }
+
+  return { multiToolSkillCallDigest, isMultiToolProjectDirectory, issueMultiToolSkillCallReceipt, attestMultiToolChatOpen };
 }
 
-async function attestMultiToolChatOpen(directory, folder, session, sessionID, scope, args, watch = false) {
-  // The desktop SDK owns both values; neither the model nor the Run checkout
-  // chooses a directory to open in the user's browser.
-  if (typeof sessionID !== "string" || session?.id !== sessionID || session.parentID
-    || (watch && session.time?.archived != null) || !/^ses_[A-Za-z0-9]{1,87}$/u.test(sessionID)
-    || !isMultiToolProjectDirectory(session.directory) || await fs.realpath(session.directory) !== folder) return null;
-  return issueMultiToolSkillCallReceipt(directory, folder, sessionID, args, {
-    sessionId: sessionID, directory: watch ? folder : session.directory, scope,
-    // Use only the title observed alongside this exact root session.
-    // It stays inside the private one-use receipt, outside MCP arguments.
-    ...(!watch && typeof session.title === "string" && session.title.trim() && session.title.trim().length <= 500
-      ? { title: session.title.trim() } : {}),
-  });
-}
+export const { multiToolSkillCallDigest, isMultiToolProjectDirectory } = multiToolReceiptProtocol({
+  createHash, randomUUID, fs, path, receiptTtlMs: MULTITOOL_SKILL_RECEIPT_TTL_MS,
+});
 
 export function buildMultiToolExtensionSource(receiptDirectory, folder, origin) {
   // Keep the installed adapter immutable. Both ends of the per-call protocol
@@ -611,10 +624,12 @@ export function buildMultiToolExtensionSource(receiptDirectory, folder, origin) 
     `const MULTITOOL_SCOPE_TOOL_NAME = ${JSON.stringify(MULTITOOL_SCOPE_TOOL_NAME)};`,
     `const MULTITOOL_SKILL_RECEIPT_FIELD = ${JSON.stringify(MULTITOOL_SKILL_RECEIPT_FIELD)};`,
     `const MULTITOOL_CHAT_RECEIPT_FIELD = ${JSON.stringify(MULTITOOL_CHAT_RECEIPT_FIELD)};`,
-    `const MULTITOOL_SKILL_RECEIPT_TTL_MS = ${MULTITOOL_SKILL_RECEIPT_TTL_MS};`,
+    `const { issueMultiToolSkillCallReceipt, attestMultiToolChatOpen } = (${multiToolReceiptProtocol.toString()})({
+      createHash, randomUUID, fs, path, receiptTtlMs: ${MULTITOOL_SKILL_RECEIPT_TTL_MS},
+    });`,
     subscriptionHost.toString(), embeddedMultiToolWatchSource(),
-    ...[watchSkillCall, multiToolScopeMatches, isMultiToolBoundSkillAction, multiToolSkillCallDigest,
-      isMultiToolProjectDirectory, issueMultiToolSkillCallReceipt, attestMultiToolChatOpen, createTrelioMultiToolExtension].map(definition => definition.toString()),
+    ...[watchSkillCall, multiToolScopeMatches, isMultiToolBoundSkillAction, createTrelioMultiToolExtension]
+      .map(definition => definition.toString()),
     `export { createSignedExtension as createTrelioMultiToolExtension };`,
     `function createSignedExtension(context, scope, server) {
       const directory = ${JSON.stringify(receiptDirectory)}, folder = ${JSON.stringify(folder)}, origin = ${JSON.stringify(origin)};

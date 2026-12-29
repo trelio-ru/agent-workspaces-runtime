@@ -3237,6 +3237,9 @@ MCP clients from locally materialized rules and profile, using the same bounds
 as the snapshot writer. Preserve stdout and the completed action when the plan
 projects the result and handles optional navigation. Read through EOF before
 using the Workspace.
+Pass Node imports into the serialized MultiTool receipt protocol explicitly.
+The packaged folder entry may rename imports from private modules. Exercise
+the standalone extension through the signed package after such changes.
 MultiTool's signed extension observes the native chat on each skill call.
 The local MCP consumes a one-use receipt for the exact call. This separates
 live browser state while preserving account authentication and admission.
