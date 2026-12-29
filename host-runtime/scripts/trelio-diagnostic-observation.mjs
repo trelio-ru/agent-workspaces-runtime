@@ -17,7 +17,11 @@ const detailKeys = {
   http: ["kind", "stage", "reason", "count"],
   process: ["kind", "stage", "reason", "count"],
   skill: ["kind", "stage", "reason", "count"],
+  skill_guard: ["kind", "stage", "reason", "count"],
+  skill_cancel: ["kind", "stage", "reason", "count"],
+  bridge_transport: ["kind", "stage", "reason", "count"],
   visual: ["kind", "stage", "reason", "count"],
+  visual_http: ["kind", "stage", "reason", "httpStatus", "count"],
   browser: ["kind", "stage", "reason", "count"],
   timeout: ["kind", "stage", "reason", "count"],
   generation: ["kind", "stage", "reason", "count"],
@@ -49,15 +53,27 @@ export const projectDiagnosticDetail = input => {
     const descriptors = Object.getOwnPropertyDescriptors(input);
     if (Object.values(descriptors).some(value => !Object.hasOwn(value, "value"))) return null;
     const value = Object.fromEntries(Object.entries(descriptors).map(([key, entry]) => [key, entry.value]));
+    // Reject e.g. ["bridge_transport"] before property lookup coerces it
+    // into the name of a legitimate vocabulary.
+    if (typeof value.kind !== "string") return null;
     const keys = detailKeys[value.kind];
     if (!keys || Object.keys(value).some(key => !keys.includes(key))) return null;
     const count = Object.hasOwn(value, "count") ? value.count : 1;
     if (!Number.isInteger(count) || count < 1 || count > 1000000) return null;
-    if (!vocabulary[value.kind + "Stages"].includes(value.stage) || !vocabulary[value.kind + "Reasons"].includes(value.reason)) return null;
+    // A bridge refusal and an RPC cancellation can happen before dispatch.
+    // They share the skill route, never the provider's vocabulary of exits.
+    const prefix = { skill_guard: "skillGuard", skill_cancel: "skillCancel", bridge_transport: "bridgeTransport" }[value.kind] ?? value.kind;
+    const stages = ["skill_guard", "skill_cancel"].includes(value.kind) ? vocabulary.skillStages : vocabulary[prefix + "Stages"];
+    if (value.kind === "visual_http") {
+      if (value.stage !== "visual_result" || value.reason !== "http_document_failure"
+        || !Number.isInteger(value.httpStatus) || value.httpStatus < 400 || value.httpStatus > 599) return null;
+    } else if (!stages.includes(value.stage) || !vocabulary[prefix + "Reasons"].includes(value.reason)) return null;
     const detail = { kind: value.kind, stage: value.stage, reason: value.reason };
     if (value.kind === "input") {
       if (!vocabulary.inputFields.includes(value.key) || !vocabulary.types.includes(value.expectedType) || !vocabulary.types.includes(value.actualType)) return null;
       Object.assign(detail, { key: value.key, expectedType: value.expectedType, actualType: value.actualType });
+    } else if (value.kind === "visual_http") {
+      detail.httpStatus = value.httpStatus;
     } else if (value.kind === "delivery") {
       if (!Number.isInteger(value.httpStatus) || value.httpStatus !== 0 && (value.httpStatus < 400 || value.httpStatus > 599)) return null;
       detail.httpStatus = value.httpStatus;
@@ -86,12 +102,14 @@ export const diagnosticDetailsMatch = (row, code, loss) => {
     || details.reduce((sum, detail) => sum + detail.count, 0) > row.count
     || new Set(details.map(detailKey)).size !== details.length) return false;
   return details.every(detail => code !== undefined
-    ? detail.kind === "account" ? code === "TRELIO_WORKSPACE_CHILD_PROCESS_FAILED"
+    ? ["account", "skill_guard"].includes(detail.kind) ? code === "TRELIO_WORKSPACE_CHILD_PROCESS_FAILED"
+      : detail.kind === "skill_cancel" ? code === "REMOTE_MCP_TOOL_CALL_CANCELLED"
+      : detail.kind === "bridge_transport" ? code === "TRELIO_BRIDGE_TRANSPORT_FAILED"
       : detail.kind === "generation" ? code === "LOCAL_CONTEXT_GENERATION_CHANGED"
       : detail.kind === "http" ? code === "TRELIO_BACKEND_HTTP_400"
       : detail.kind === "process" ? vocabulary.processCodes.includes(code)
       : detail.kind === "skill" ? code.startsWith("TRELIO_SKILL_RUNTIME_EXIT_")
-      : detail.kind === "visual" ? code === "REMOTE_MCP_PROVIDER_ERROR" || code.startsWith("TRELIO_SKILL_RUNTIME_EXIT_")
+      : ["visual", "visual_http"].includes(detail.kind) ? code === "REMOTE_MCP_PROVIDER_ERROR" || code.startsWith("TRELIO_SKILL_RUNTIME_EXIT_")
       : detail.kind === "browser" ? vocabulary.browserCodes.includes(code)
       : detail.kind === "timeout" ? code === "REMOTE_MCP_TRELIO_TIMEOUT"
         && (detail.reason === "call_deadline" || ["http_headers", "http_body"].includes(detail.stage))
@@ -102,15 +120,16 @@ export const diagnosticDetailsMatch = (row, code, loss) => {
 // Live collection, journal replay and capability downgrade must agree.
 // A shared child code alone cannot identify the skill account guard.
 const matchesDetailRoute = (sample, detail, code) => {
-  if (detail.kind === "visual" && code?.startsWith("TRELIO_SKILL_RUNTIME_EXIT_")) return sample.boundary === "mcp"
+  const visual = detail.kind === "visual" || detail.kind === "visual_http";
+  if (visual && code?.startsWith("TRELIO_SKILL_RUNTIME_EXIT_")) return sample.boundary === "mcp"
     && sample.tool === "continue_trelio_workspace_action" && sample.operation === "skill_run";
   // A long browser download settles on the workspace transfer receipt.
   // Before operation negotiation, transfer labels serialized as unknown.
   // An unrelated remote MCP result never owns a local visual reason.
-  if (detail.kind === "visual") return sample.boundary === "mcp" && (sample.tool === "use_trelio_browser"
+  if (visual) return sample.boundary === "mcp" && (sample.tool === "use_trelio_browser"
     || sample.tool === "continue_trelio_workspace_action" &&
       ["skill_run", "transfer_status", "transfer_cancel", "unknown"].includes(sample.operation));
-  if (detail.kind === "account") return sample.boundary === "mcp"
+  if (["account", "skill_guard", "skill_cancel", "bridge_transport"].includes(detail.kind)) return sample.boundary === "mcp"
     && sample.tool === "continue_trelio_workspace_action" && sample.operation === "skill_run";
   if (detail.kind === "timeout") return sample.boundary === "mcp"
     && sample.tool === "continue_trelio_local_action" && sample.operation === "action";

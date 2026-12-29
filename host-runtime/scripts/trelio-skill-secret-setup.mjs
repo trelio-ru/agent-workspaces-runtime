@@ -3,6 +3,7 @@ import path from "node:path";
 import { canonicalJson } from "./trelio-company-encryption.mjs";
 import { sameLocalPath } from "./trelio-local-path.mjs";
 import { splitAccountArguments } from "./trelio-skill-accounts.mjs";
+import { SkillRunGuardError } from "./trelio-process-diagnostics.mjs";
 
 export const SKILL_SECRET_SETUP_FILE = "trelio-secret-setup.json";
 const invalid = () => new Error("Подписанная декларация настройки навыка недействительна.");
@@ -115,8 +116,9 @@ const FIELD_KEY = /^[a-z][a-z0-9_]{0,63}$/u;
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
 const COMMAND = /^[a-z][a-z0-9-]{0,47}$/u;
 
-const invalidAccount = (code = 'SKILL_SECRET_ACCOUNT_UNAVAILABLE') =>
-  Object.assign(new Error(code), { code });
+const invalidAccount = code => code === undefined
+  ? new SkillRunGuardError('SKILL_SECRET_ACCOUNT_UNAVAILABLE')
+  : Object.assign(new Error(code), { code });
 
 // A Secret account is a portable card, not an alias for a device-local entry.
 // The signed provider controls which top-level commands and exact field set

@@ -1808,6 +1808,11 @@ publication tooling также остаются вне этого публичн
   Other typed account failures require the negotiated bridge exit and final
   host frame. Negotiate both account vocabularies. Reporting never enables
   discovery, changes a binding or interprets a provider exit as a host refusal.
+  Сохраняй раздельно отказ проверки хоста до запуска навыка, причину отмены
+  активного MCP-вызова и ошибку соединения bridge. Подтверждай их в месте
+  отказа и согласуй вид и словарь причин с сервером. Для Telegram и IMAP
+  уточняй только проверенные пары полей адаптера. HTTP-статус визуального
+  отказа передавай без адреса, текста страницы и данных CDP.
   Retain typed review, decision and delegation refusals through native MCP.
   Keep native tool names aligned with the backend catalogue.
   Preserve local search lifecycle codes without poll IDs or queries.

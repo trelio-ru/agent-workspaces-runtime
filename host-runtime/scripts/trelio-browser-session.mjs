@@ -1,5 +1,6 @@
 import { DESKTOP_PROFILE_ORIGIN, FIPPO_SERVICE_ORIGIN } from "./trelio-public-service-diagnostic.mjs";
 import { sliceUtf16CodePoints } from "./trelio-context-search-matching.mjs";
+import { SkillRunGuardError } from "./trelio-process-diagnostics.mjs";
 /**
  * Shared browser-session runtime for signed Agent Skills.
  *
@@ -118,7 +119,7 @@ export function assertSkillBrowserTextSupported(manifest, args) {
     || !Buffer.isBuffer(marker?.bytes) || marker.bytes.length > 64
     || marker.bytes.toString('utf8').trim() !== '{"schemaVersion":1}'
     || !isSkillBrowserTextCommand(args)) {
-    throw browserTextError('SKILL_BROWSER_TEXT_UNSUPPORTED');
+    throw new SkillRunGuardError('SKILL_BROWSER_TEXT_UNSUPPORTED');
   }
 }
 
@@ -161,7 +162,7 @@ export async function readSkillInput(stream) {
 
 export function assertSkillInputSupported(manifest, args, value) {
   const marker = manifest.files.find(file => file.path === SKILL_INPUT_MARKER);
-  const unsupported = () => { throw browserTextError('SKILL_INPUT_UNSUPPORTED'); };
+  const unsupported = () => { throw new SkillRunGuardError('SKILL_INPUT_UNSUPPORTED'); };
   if (manifest.entrypoint.interpreter !== 'node' || !manifest.capabilities.includes('local-session')
     || !Buffer.isBuffer(marker?.bytes) || marker.bytes.length > 2048
     || args.some(arg => /^--(?:input-stdin|input-file|inputFile)(?:=|$)/u.test(arg))) unsupported();

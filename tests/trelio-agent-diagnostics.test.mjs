@@ -2,6 +2,8 @@ import { nativeMcpDiagnosticCode, parseBridgeHttpDiagnostic } from "../host-runt
 import assert from "node:assert/strict";
 import test from "node:test";
 import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { visualMcpResult } from "../host-runtime/scripts/trelio-visual-result.mjs";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import {randomUUID} from 'node:crypto';
 import { buildAgentDiagnosticEvent, createAgentDiagnosticReporter, sendAgentDiagnosticBatch } from "../host-runtime/scripts/trelio-agent-diagnostics.mjs";
@@ -75,6 +77,8 @@ test("ordinary exact Telegram read forwards a complete closed refusal and drops 
         providerCode: "TELEGRAM_EXACT_READ_UNAVAILABLE",
         diagnostic: { category, stage, nextStep, automaticRetry: false },
       });
+      const evidence = projectDiagnosticDetail(processDiagnosticEvidence(parseProcessDiagnostic("Ошибка: " + frame)));
+      assert.equal(evidence.reason, category === "unknown" ? payload.code : "TELEGRAM_EXACT_REFERENCE_MISMATCH");
       return true;
     });
   }
@@ -98,6 +102,18 @@ test("ordinary exact Telegram read forwards a complete closed refusal and drops 
       { kind: "skill", stage: "skill_run", reason: portableCode });
     return true;
   });
+  for (const code of ["SKILL_DEPENDENCY_MISSING", "SKILL_HOST_CONTEXT_INVALID", "SKILL_AUTHENTICATION_REQUIRED",
+    "TELEGRAM_ACCOUNT_REMOVED", "TELEGRAM_CHAT_RESOLUTION_FAILED"]) {
+    const exit = code.startsWith("SKILL_") ? 1 : 2;
+    await write(JSON.stringify({ ok: false, code, error: "PRIVATE", diagnostic: skillDiagnostic(code) }), exit);
+    await assert.rejects(run(["read", "--link=https://example.test"]), error => {
+      assert.equal(error.diagnosticCode, "TRELIO_SKILL_RUNTIME_EXIT_" + exit);
+      const frame = formatBridgeCommandError(error);
+      assert.doesNotMatch(frame, /PRIVATE/u);
+      assert.equal(projectDiagnosticDetail(processDiagnosticEvidence(parseProcessDiagnostic("Ошибка: " + frame))).reason, code);
+      return true;
+    });
+  }
   for (const stderr of [JSON.stringify({ ...payload, ok: true }),
     JSON.stringify({ ok: false, code: portableCode }),
     JSON.stringify({ ok: false, code: portableCode, diagnostic: skillDiagnostic("SKILL_REQUEST_TIMEOUT") }),
@@ -272,7 +288,7 @@ test("dispatcher uses the fixed child category while preserving local recovery a
 // Regression for the observed amplification bug: timeout must not start four
 // parallel protected-store reads, and a late read must never initiate HTTP.
 import { createObservationTransport } from "../host-runtime/scripts/trelio-diagnostic-reporter.mjs";
-import { addDiagnosticDetail, buildDiagnosticObservation, isDiagnosticObservation, projectDiagnosticDetail, rememberDiagnosticDetail, readDiagnosticDetail } from "../host-runtime/scripts/trelio-diagnostic-observation.mjs";
+import { addDiagnosticDetail, buildDiagnosticObservation, isCompleteSkillDiagnostic, isDiagnosticObservation, projectDiagnosticDetail, rememberDiagnosticDetail, readDiagnosticDetail } from "../host-runtime/scripts/trelio-diagnostic-observation.mjs";
 import { writeDiagnosticJournal, readDiagnosticJournal, acknowledgeDiagnosticJournal } from "../host-runtime/scripts/trelio-diagnostic-journal.mjs";
 import { recordRuntimeHookDiagnostic } from "../host-runtime/scripts/trelio-runtime-session.mjs";
 import { TrelioApiError } from "../host-runtime/scripts/trelio-workspace.mjs";
@@ -1143,6 +1159,55 @@ test("typed host account refusals preserve only reviewed facts through the wrapp
   }
 });
 
+test("only negotiated host guards and complete bridge transports explain their own failed skill run", async t => {
+  // Reject an injected stdin flag before the bridge can resolve a package.
+  // The exact same host command keeps exit 1 outside the private MCP channel.
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "trelio-skill-guard-"));
+  t.after(() => fs.rm(home, { recursive: true, force: true }));
+  const script = fileURLToPath(new URL("../host-runtime/scripts/trelio-workspace.mjs", import.meta.url));
+  const launch = enabled => spawnSync(process.execPath, [script, "skill", "run", "--", "--input-stdin"], {
+    cwd: home, encoding: "utf8", env: { HOME: home, USERPROFILE: home, CODEX_HOME: home, TRELIO_CONFIG_HOME: home,
+      TRELIO_CACHE_HOME: home, TRELIO_BRIDGE_ACCOUNT_DIAGNOSTICS: enabled ? "1" : "" },
+  });
+  const direct = launch(false), child = launch(true);
+  assert.equal(direct.status, 1);
+  assert.equal(direct.stderr, "Ошибка: SKILL_INPUT_UNSUPPORTED\n");
+  assert.equal(child.status, ACCOUNT_DIAGNOSTIC_BRIDGE_EXIT);
+  assert.equal(child.stderr, "\n" + direct.stderr);
+  const input = { schemaVersion: 1, operation: "skill_run", parameters: {
+    companyId: randomUUID(), releaseId: randomUUID(), skillId: "example-skill", arguments: ["inspect"],
+  } };
+  const observe = async (code, stderr, options = {}) => {
+    let calls = 0;
+    const runBridge = async () => {
+      calls++;
+      throw Object.assign(new Error("PRIVATE"), { code, stderr, ...options });
+    };
+    const failure = await executeTrelioWorkspaceActionOperation("https://fixture.invalid", input, { runBridge }).catch(e => e);
+    assert.equal(calls, 1);
+    assert.equal(failure.details.nextCall, undefined);
+    const sample = buildDiagnosticObservation("continue_trelio_workspace_action", input, failure.diagnosticCode ?? failure.code);
+    addDiagnosticDetail(sample.outcomes[0], readDiagnosticDetail(failure), sample);
+    assert.ok(isDiagnosticObservation(sample));
+    assert.doesNotMatch(JSON.stringify(sample), /PRIVATE/u);
+    return sample.outcomes[0].details?.[0];
+  };
+  for (const reason of contract.detailEvidence.skillGuardReasons) {
+    const stderr = "PRIVATE" + child.stderr.replace("SKILL_INPUT_UNSUPPORTED", reason);
+    assert.deepEqual(await observe(child.status, stderr), { kind: "skill_guard", stage: "skill_run", reason, count: 1 });
+    assert.equal(await observe(1, stderr), undefined);
+    assert.equal(await observe(child.status, stderr.slice(0, -1)), undefined);
+    assert.equal(await observe(child.status, stderr, { signal: "SIGTERM" }), undefined);
+  }
+  const transport = causeCode => "Ошибка: " + JSON.stringify({ code: "TRELIO_BRIDGE_TRANSPORT_FAILED",
+    details: { phase: "api_request", causeCode, proxy: "PRIVATE" } }) + "\n";
+  for (const reason of contract.detailEvidence.bridgeTransportReasons)
+    assert.deepEqual(await observe(1, transport(reason)), { kind: "bridge_transport", stage: "api_request", reason, count: 1 });
+  assert.equal(await observe(1, transport("PRIVATE")), undefined);
+  assert.equal(await observe(1, transport("ECONNRESET"), { killed: true }), undefined);
+  assert.equal(await observe(1, transport("ECONNRESET").slice(0, -1)), undefined);
+});
+
 test("a provider lookalike, another exit or a partial account frame cannot certify a host refusal", () => {
   const code = ACCOUNT_DIAGNOSTIC_BRIDGE_EXIT;
   const stderr = "Ошибка: " + formatBridgeCommandError(new SkillAccountImportError("invalid_json"), "skill") + "\n";
@@ -1229,6 +1294,73 @@ const observedRefusal = (skillId, payload, { pipe = "stdout", exitCode = 1 } = {
   const error = { code: 1, stdout: pipe === "stdout" ? output : "", stderr };
   return workspaceProcessEvidence(parseProcessDiagnostic(stderr), error, { operation: "skill_run", parameters: { skillId } });
 };
+
+test("only reviewed Telegram bootstrap pairs cross the bridge with a complete diagnostic", () => {
+  const code = "TELEGRAM_BOOTSTRAP_FAILED";
+  const raw = { ok: false, code, diagnostic: skillDiagnostic(code), message: "PRIVATE" };
+  const project = frame => {
+    const failure = skillSetupExitError(2, { skillId: "telegram-mtproto", stderr: JSON.stringify(frame),
+      validateDiagnostic: isCompleteSkillDiagnostic });
+    const serialized = formatBridgeCommandError(failure);
+    assert.doesNotMatch(serialized, /PRIVATE/u);
+    return projectDiagnosticDetail(processDiagnosticEvidence(parseProcessDiagnostic("Ошибка: " + serialized))).reason;
+  };
+  for (const [stage, reasons] of [["venv", ["creation_failed"]], ...["build_tools", "provider_sdk"].map(name =>
+    [name, ["timeout", "launch_failed", "registry_unavailable", "install_failed"]])]) {
+    for (const reason of reasons) {
+      const expected = "TELEGRAM_BOOTSTRAP_" + stage.toUpperCase() + "_" + reason.toUpperCase();
+      const frame = { ...raw, details: { stage, reason, output: "PRIVATE" } };
+      assert.equal(project(frame), expected);
+      assert.equal(observedRefusal("telegram-mtproto", frame).reason, expected);
+      assert.equal(observedRefusal("other", frame).reason, "REFUSAL_CODE_UNREVIEWED");
+      assert.equal(project({ ...frame, code: expected, diagnostic: skillDiagnostic(expected) }), "unknown");
+      assert.equal(project({ ...frame, diagnostic: undefined }), "unknown");
+      assert.equal(project({ ...frame, success: true }), "unknown");
+    }
+  }
+  for (const details of [{}, { stage: "venv", reason: "timeout" }, { stage: "build_tools", reason: ["timeout"] }])
+    assert.equal(project({ ...raw, details }), code);
+});
+
+test("IMAP distinguishes typed causes and response codes without interpreting the server message", () => {
+  for (const stage of ["connection", "authentication"]) {
+    const code = "email_imap_" + stage + "_failed";
+    const frame = { ok: false, code, diagnostic: skillDiagnostic(code.toUpperCase()), error: "PRIVATE" };
+    const imap = { stage, status: null, responseCode: null, responseTextOmitted: true, automaticRetryAllowed: false };
+    const project = extra => observedRefusal("email-imap-smtp", { ...frame, imap: { ...imap, ...extra } }).reason;
+    for (const reasonCode of ["dns_failure", "timeout", "connection_refused", "certificate_verification_failed",
+      "tls_failure", "invalid_encoding", "disconnected", "protocol_error"]) {
+      const exact = "EMAIL_IMAP_" + reasonCode.toUpperCase();
+      assert.equal(project({ reasonCode }), exact);
+      assert.equal(observedRefusal("email-imap-smtp", { ...frame, code: exact, diagnostic: skillDiagnostic(exact) }).reason,
+        "REFUSAL_CODE_UNREVIEWED");
+    }
+    const denied = { reasonCode: "server_rejected", status: "NO" };
+    const failure = { ...frame, imap: { ...imap, ...denied, responseCode: "NOPERM" } };
+    assert.equal(observedRefusal("email-imap-smtp", { ...failure, diagnostic: undefined }).reason, "EMAIL_IMAP_SERVER_NOPERM");
+    assert.equal(observedRefusal("email-imap-smtp", { ...failure,
+      diagnostic: { ...frame.diagnostic, category: "unknown" } }).reason, code.toUpperCase());
+    assert.equal(observedRefusal("email-imap-smtp", { ...failure, state: "success" }).reason, "REFUSAL_INVALID_FRAME");
+    for (const responseCode of ["AUTHENTICATIONFAILED", "AUTHORIZATIONFAILED", "EXPIRED", "PRIVACYREQUIRED",
+      "CONTACTADMIN", "NOPERM", "UNAVAILABLE", "LIMIT", "SERVERBUG", "CLIENTBUG"]) {
+      assert.equal(project({ ...denied, responseCode }), "EMAIL_IMAP_SERVER_" + responseCode);
+    }
+    for (const extra of [denied, { ...denied, responseCode: "ALERT" }, { reasonCode: "transport_failure" },
+      { ...denied, status: "OK", responseCode: "NOPERM" }, { reasonCode: "timeout", stage: "preflight" },
+      { reasonCode: "timeout", responseTextOmitted: false }, { reasonCode: "timeout", automaticRetryAllowed: true }])
+      assert.equal(project(extra), code.toUpperCase());
+  }
+});
+
+test("new WhatsApp monitor, protocol and reference codes require the reviewed adapter", () => {
+  for (const code of ["MONITOR_BUFFER_PENDING", "MONITOR_DELIVERY_PENDING", "MONITOR_HISTORY_GAP",
+    "MONITOR_OFFLINE_MARKER_PENDING", "MONITOR_SYNC_PENDING", "PROTOCOL_LOGIN_REQUIRED", "PROTOCOL_READ_ONLY_ON_WINDOWS",
+    "REFERENCE_CHANGED", "REFERENCE_INVALID", "REFERENCE_NOT_FOUND", "PROTOCOL_NOT_SUPPORTED_ON_WINDOWS"]) {
+    const frame = { ok: false, code, diagnostic: skillDiagnostic(code) };
+    assert.equal(observedRefusal("whatsapp-web", frame).reason, code);
+    assert.equal(observedRefusal("other-skill", frame).reason, "REFUSAL_CODE_UNREVIEWED");
+  }
+});
 
 test("reviewed legacy adapters decode only their own complete failing envelope", () => {
   for (const [skill, payload, expected] of [
@@ -1410,6 +1542,57 @@ test("the same validated visual refusal is retained under a skill exit as well a
   assert.equal(isDiagnosticObservation({ ...sample, operation: "open" }), false);
 });
 
+test("skill guards, cancellation, bridge transport and visual HTTP negotiate without changing UUIDs or old counts", async () => {
+  const visual = { kind: "trelio.visual-browser/v1", state: "error", reason: "http_document_failure",
+    httpStatus: 503, origin: "https://private.example" };
+  const http = { kind: "visual_http", stage: "visual_result", reason: visual.reason, httpStatus: 503 };
+  assert.deepEqual(observedRefusal("example-skill", visual), http);
+  assert.deepEqual(readDiagnosticDetail(visualMcpResult(visual)), { ...http, count: 1 });
+  for (const httpStatus of [undefined, null, 0, 399, 600, "500"]) assert.equal(projectDiagnosticDetail({ ...http, httpStatus }), null);
+  assert.equal(projectDiagnosticDetail({ ...http, origin: visual.origin }), null);
+  const sample = buildDiagnosticObservation("continue_trelio_workspace_action", { operation: "skill_run" }, null);
+  for (const [code, detail] of [
+    ["TRELIO_WORKSPACE_CHILD_PROCESS_FAILED", { kind: "skill_guard", stage: "skill_run", reason: "SKILL_INPUT_UNSUPPORTED" }],
+    ["TRELIO_BRIDGE_TRANSPORT_FAILED", { kind: "bridge_transport", stage: "bridge_compatibility", reason: "ENOTFOUND" }],
+    ["REMOTE_MCP_TOOL_CALL_CANCELLED", { kind: "skill_cancel", stage: "skill_run", reason: "client_notification" }],
+    ["REMOTE_MCP_PROVIDER_ERROR", http], ["TRELIO_SKILL_RUNTIME_EXIT_1", http],
+  ]) {
+    const row = { code, count: 1, field: "unknown" };
+    assert.equal(projectDiagnosticDetail({ ...detail, kind: [detail.kind] }), null);
+    sample.outcomes.push(row);
+    addDiagnosticDetail(row, detail, sample);
+    assert.deepEqual(row.details, [{ ...detail, count: 1 }]);
+    assert.equal(isDiagnosticObservation({ ...sample, operation: "open", outcomes: [row] }), false);
+    assert.equal(isDiagnosticObservation({ ...sample, outcomes: [{ ...row, code: "OK" }] }), false);
+  }
+  const original = structuredClone(sample);
+  const e = contract.detailEvidence;
+  const advertised = { detailSkillGuardReasons: e.skillGuardReasons, detailSkillCancelReasons: e.skillCancelReasons,
+    detailBridgeTransportReasons: e.bridgeTransportReasons };
+  for (const [kinds, reasons] of [[e.kinds, advertised], [e.kinds, {}], [["visual"], advertised], [["process"], {}]]) {
+    let posted;
+    const send = createObservationTransport({ readToken: async () => "fixture", fetchImpl: async (url, options) => {
+      if (url.pathname.endsWith("capabilities")) return Response.json({ schemaVersion: 2, errorCodes: contract.errorCodes,
+        detailEvidenceVersion: e.version, detailEvidenceKinds: kinds, ...reasons });
+      [posted] = JSON.parse(options.body).samples;
+      return new Response(null, { status: 204 });
+    } });
+    await send("https://fixture.invalid", [sample]);
+    const expected = structuredClone(original);
+    if (kinds !== e.kinds || reasons !== advertised) for (const row of expected.outcomes.slice(0, 3)) delete row.details;
+    if (!kinds.includes("visual_http")) {
+      for (const row of expected.outcomes.slice(3)) {
+        if (kinds.includes("visual")) row.details = [{ kind: "visual", stage: http.stage, reason: http.reason, count: 1 }];
+        else if (row.code === "REMOTE_MCP_PROVIDER_ERROR") delete row.details;
+        else row.details = [{ kind: "process", stage: "skill_run", reason: "unknown", count: 1 }];
+      }
+    }
+    assert.deepEqual(posted, expected);
+    assert.deepEqual(sample, original);
+    assert.ok(isDiagnosticObservation(posted));
+  }
+});
+
 test("skill cause overflow rolls over a bounded sample without losing one refusal or its count", async () => {
   const batches = [];
   const reporter = createAgentDiagnosticReporter({ origin: "https://fixture.invalid", journal: null, delayMs: 60000,
@@ -1442,6 +1625,8 @@ test("strict old and current catalogs negotiate portable reasons, operations, UU
     validationFields: contract.validationFields, detailEvidenceKinds: detailEvidence.kinds,
     detailSkillReasons: detailEvidence.skillReasons, detailEvidenceVersion: detailEvidence.version,
     detailAccountStages: detailEvidence.accountStages, detailAccountReasons: detailEvidence.accountReasons,
+    detailSkillGuardReasons: detailEvidence.skillGuardReasons, detailSkillCancelReasons: detailEvidence.skillCancelReasons,
+    detailBridgeTransportReasons: detailEvidence.bridgeTransportReasons,
   };
   // The deployed decoder refuses oversized capabilities before reading any
   // rows. Exercise the full negotiated catalog, not a three-code fixture.

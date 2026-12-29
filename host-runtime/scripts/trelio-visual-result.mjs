@@ -596,6 +596,11 @@ export function visualRefusalEvidence(metadata) {
     return keep('visual_document', networkError ? 'network_error' : failure
       ?? (stage === 'response_interception' ? 'unknown' : stage));
   }
+  // Validation ties this status to the failed HTTPS document. Neither its
+  // origin nor the error page may be copied to the diagnostic journal.
+  if (metadata.reason === 'http_document_failure') return {
+    kind: 'visual_http', stage: 'visual_result', reason: metadata.reason, httpStatus: metadata.httpStatus,
+  };
   return keep('visual_result', metadata.reason === 'none' ? 'unknown' : metadata.reason);
 }
 

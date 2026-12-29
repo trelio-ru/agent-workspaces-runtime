@@ -19,12 +19,12 @@ import diagnosticContract from "./trelio-agent-diagnostics-contract.json" with {
 import { rememberDiagnosticDetail, readDiagnosticDetail, diagnosticValueType, parseBrowserFailureEvidence, isCompleteSkillDiagnostic } from "./trelio-diagnostic-observation.mjs";
 import { isSkillDiagnostic, SKILL_DIAGNOSTIC_CONTRACT } from "./trelio-agent-skill-budget.mjs";
 import { failedSkillFrame, legacySkillFailureCode, SKILL_REFUSAL_MAX_BYTES, processDiagnosticEvidence, isTelegramExactRead, parseProcessDiagnostic, ProcessDiagnosticError, skillOutputFailureCode,
-  TELEGRAM_EXACT_READ_MESSAGE } from "./trelio-process-diagnostics.mjs";
+  telegramBootstrapReason, TELEGRAM_EXACT_READ_MESSAGE } from "./trelio-process-diagnostics.mjs";
 import { parseBridgeHttpDiagnostic, runtimeAdmissionRecovery, bridgeHttpDiagnosticCode } from "./trelio-bridge-http-diagnostics.mjs";
 import { secretBrowserPreflightTimeoutMessage } from "./trelio-secret-browser-native.mjs";
 import { parseVisualSkillOutput, visualRefusalEvidence, VISUAL_RESULT_KIND } from "./trelio-visual-result.mjs";
 import { BROWSER_PROFILE_LIMIT_ERROR, BROWSER_PROFILE_LIMIT_HELP, encodeSkillInput, isSkillBrowserText, isSkillBrowserTextCommand } from "./trelio-browser-session.mjs";
-import { ACCOUNT_SELECTION_FAILURES, ACCOUNT_SETUP_REQUIRED_BRIDGE_EXIT, bridgeAccountEvidence, splitAccountArguments } from "./trelio-skill-accounts.mjs";
+import { ACCOUNT_SELECTION_FAILURES, ACCOUNT_SETUP_REQUIRED_BRIDGE_EXIT, ACCOUNT_DIAGNOSTIC_BRIDGE_EXIT, bridgeAccountEvidence, splitAccountArguments } from "./trelio-skill-accounts.mjs";
 import {
   compactCategorizedSearchGuidance, getCategorizedGuidanceLimit, guidanceSearchInput,
   MAX_NAMED_SKILL_QUERIES, rankAgentSkillSearchDocuments, rankCategorizedAgentGuidance, resolveNamedAgentSkills,
@@ -11901,8 +11901,26 @@ const legacySkillReasons = new Map([
 ]);
 const canonicalSkillCode = code => typeof code === "string" && /^[a-z][a-z0-9_]{1,79}$/u.test(code)
   ? code.toUpperCase() : code;
+// Match the IMAP adapter's tagged response or typed local exception. A NO
+// or BAD by itself, an ALERT or a transport catch-all cannot tell why login
+// failed. Neither the server's text nor its endpoint is diagnostic evidence.
+const imapRefusalReason = (code, imap) => {
+  if (imap?.responseTextOmitted !== true || imap.automaticRetryAllowed !== false
+    || !["connection", "authentication"].includes(imap.stage)
+    || code !== "EMAIL_IMAP_" + imap.stage.toUpperCase() + "_FAILED") return;
+  if (imap.reasonCode === "server_rejected" && ["NO", "BAD"].includes(imap.status)
+    && ["AUTHENTICATIONFAILED", "AUTHORIZATIONFAILED", "EXPIRED", "PRIVACYREQUIRED", "CONTACTADMIN",
+      "NOPERM", "UNAVAILABLE", "LIMIT", "SERVERBUG", "CLIENTBUG"].includes(imap.responseCode)) {
+    return "EMAIL_IMAP_SERVER_" + imap.responseCode;
+  }
+  if (imap.status === null && imap.responseCode === null && ["dns_failure", "timeout", "connection_refused",
+    "certificate_verification_failed", "tls_failure", "invalid_encoding", "disconnected", "protocol_error"].includes(imap.reasonCode)) {
+    return "EMAIL_IMAP_" + imap.reasonCode.toUpperCase();
+  }
+};
 const reviewedSkillReason = (skillId, frame) => {
-  // A v1 diagnostic is data, never an instruction. Project only its code.
+  // A v1 diagnostic is data, never an instruction. Validate its code before
+  // applying the selected adapter's reviewed refinement.
   // A different top-level code or two competing envelopes cannot establish
   // one cause. Do not mine messages, arbitrary nested errors or failed checks.
   const diagnostics = [frame.diagnostic, frame.details?.diagnostic].filter(value =>
@@ -11925,8 +11943,14 @@ const reviewedSkillReason = (skillId, frame) => {
   if (code.startsWith("SKILL_")) {
     return isCompleteSkillDiagnostic(diagnostic, code) ? code : "REFUSAL_CODE_UNREVIEWED";
   }
+  if (Object.hasOwn(skillAdapters, skillId) && skillAdapters[skillId].includes(code)) {
+    if (skillId === "email-imap-smtp" && frame.ok === false && (!diagnostic || isCompleteSkillDiagnostic(diagnostic, code)))
+      return imapRefusalReason(code, frame.imap) ?? code;
+    if (skillId === "telegram-mtproto" && code === "TELEGRAM_BOOTSTRAP_FAILED"
+      && isCompleteSkillDiagnostic(diagnostic, code)) return telegramBootstrapReason(frame.details) ?? code;
+    return code;
+  }
   if (code === BROWSER_PROFILE_LIMIT_ERROR ||
-      Object.hasOwn(skillAdapters, skillId) && skillAdapters[skillId].includes(code) ||
       legacySkillReasons.get(skillId)?.includes(code) ||
       oldSearchAdapters.has(skillId) && code === "MANAGED_SEARCH_RUNTIME_FAILED") return code;
   return "REFUSAL_CODE_UNREVIEWED";
@@ -12017,6 +12041,15 @@ export const workspaceActionFailureCode = (
   if (error?.killed === true) return "TRELIO_WORKSPACE_PROCESS_TERMINATED";
   if (Number.isInteger(error?.code)) return "TRELIO_WORKSPACE_CHILD_PROCESS_FAILED";
   return "TRELIO_WORKSPACE_ACTION_FAILED";
+};
+
+// Status 79 and the complete final host line travel together. A provider
+// spelling a known reason, even on its own exit 79, gets a normal bridge
+// exit instead. Never grant account recovery or inspect a Secret pipe here.
+const bridgeSkillGuardEvidence = error => {
+  if (error?.code !== ACCOUNT_DIAGNOSTIC_BRIDGE_EXIT || error.killed || error.signal || typeof error.stderr !== "string") return null;
+  const reason = diagnosticContract.detailEvidence.skillGuardReasons.find(code => error.stderr.endsWith("\nОшибка: " + code + "\n"));
+  return reason ? { kind: "skill_guard", stage: "skill_run", reason } : null;
 };
 
 const parseBridgeTransportError = (stderr, operation) => {
@@ -12731,7 +12764,16 @@ export const executeTrelioWorkspaceActionOperation = async (
       runtimeRecovery.code, runtimeRecovery.message, runtimeRecovery.details,
     );
     const transportError = parseBridgeTransportError(error?.stderr, invocation.operation);
-    if (transportError) throw transportError;
+    if (transportError) {
+      // Only complete bridge failures own a transport cause. The existing
+      // parser already reduced OS errors to a closed phase and errno. Its
+      // UNKNOWN fallback deliberately has no diagnostic reason.
+      if (invocation.operation === "skill_run" && error.code === 1 && !error.killed && !error.signal && error.stderr.endsWith("\n")) {
+        rememberDiagnosticDetail(transportError, { kind: "bridge_transport",
+          stage: transportError.details.phase, reason: transportError.details.causeCode });
+      }
+      throw transportError;
+    }
     const activeRunRecovery = parseWorkspaceActiveRunRequiredError(
       error?.stderr,
       invocation.operation,
@@ -12826,7 +12868,7 @@ export const executeTrelioWorkspaceActionOperation = async (
     const skillId = invocation.operation === "skill_run" ? invocation.parameters.skillId.trim() : undefined;
     if (processDiagnostic?.diagnostic || processDiagnostic?.providerCode && skillId !== "telegram-mtproto") {
       // A lookalike frame from a different adapter carries no Telegram evidence.
-      const { diagnostic, providerCode, retryAfterSeconds, ...processOnly } = processDiagnostic;
+      const { diagnostic, providerCode, retryAfterSeconds, bootstrapReason, ...processOnly } = processDiagnostic;
       processDiagnostic = processOnly;
     }
     const failureCode = workspaceActionFailureCode(error, invocation.operation, processDiagnostic, skillId);
@@ -12869,7 +12911,7 @@ export const executeTrelioWorkspaceActionOperation = async (
     if (invocation.operation === "skill_run" && failureCode === "TRELIO_WORKSPACE_CHILD_PROCESS_FAILED") {
       // A host catalogue edit can also fail with ACCOUNT_NOT_BOUND. Preserve
       // its child counter, never grant selection recovery from a diagnostic.
-      rememberDiagnosticDetail(actionError, bridgeAccountEvidence(error));
+      rememberDiagnosticDetail(actionError, bridgeAccountEvidence(error) ?? bridgeSkillGuardEvidence(error));
     }
     if (invocation.operation === "secret_browser_fill") rememberDiagnosticDetail(actionError, parseBrowserFailureEvidence(error?.stderr));
     throw actionError;

@@ -59,7 +59,7 @@ import {
   isWorkspaceRecoveryDirectory,
 } from "./trelio-workspace-directory.mjs";
 import { execFile, spawn } from "node:child_process";
-import { isTelegramExactRead, ProcessDiagnosticError, processDiagnosticCauseCode, SKILL_REFUSAL_MAX_BYTES,
+import { isTelegramExactRead, ProcessDiagnosticError, processDiagnosticCauseCode, SkillRunGuardError, SKILL_REFUSAL_MAX_BYTES,
   grantedSkillExitError, skillExactReadExitError, skillRuntimeExitError, skillSetupExitError, skillOutputFailureCode } from "./trelio-process-diagnostics.mjs";
 import { buildBridgeHttpErrorFrame } from "./trelio-bridge-http-diagnostics.mjs";
 import { isUtf8 } from "node:buffer";
@@ -10760,12 +10760,12 @@ const skillCommand = async (
   const secretAccountSelector = skillSubcommand === "run" ? splitSkillSecretAccountArguments(positional.slice(1)) : null;
   if (secretAccountSelector && (currentWorkspaceExecutionProfile()
     || browserText !== undefined || skillInput !== undefined || grantedStdin !== null || Object.keys(grantedEnvironment).length)) {
-    throw Object.assign(new Error("Choose a Fippo credential through its protected account checkout."), {code:"SKILL_SECRET_ACCOUNT_UNAVAILABLE"});
+    throw new SkillRunGuardError("SKILL_SECRET_ACCOUNT_UNAVAILABLE", "Choose a Fippo credential through its protected account checkout.");
   }
   // This flag is added only after verifying the signed command opt-in.
   // A caller must not be able to reinterpret protected checkout stdin as input.
   if (skillSubcommand === "run" && positional.slice(1).some(arg => /^--input-stdin(?:=|$)/u.test(arg))) {
-    throw Object.assign(new Error("SKILL_INPUT_UNSUPPORTED"), { code: "SKILL_INPUT_UNSUPPORTED" });
+    throw new SkillRunGuardError("SKILL_INPUT_UNSUPPORTED");
   }
   if (skillSubcommand === "pack") {
     const sourceDirectory = path.resolve(String(options.source || ""));
@@ -10921,7 +10921,7 @@ const skillCommand = async (
   if (modelInput) {
     if (currentWorkspaceExecutionProfile() || grantedStdin !== null || Object.keys(grantedEnvironment).length) {
       const code = browserText !== undefined ? 'SKILL_BROWSER_TEXT_UNSUPPORTED' : 'SKILL_INPUT_UNSUPPORTED';
-      throw Object.assign(new Error(code), { code });
+      throw new SkillRunGuardError(code);
     }
     const manifest = artifactForCache.parsedPackage;
     const browserArguments = manifest.capabilities.includes(ACCOUNT_CAPABILITY)
@@ -10934,7 +10934,7 @@ const skillCommand = async (
     ? splitAccountArguments(providerArguments) : { providerArguments, accountId: null };
   const readsSignedGuide = Boolean(guidePaths && guideArguments.providerArguments[0] === "guides");
   const setupCommand = readSkillSecretSetupCommand(artifactForCache.parsedPackage, providerArguments);
-  if (modelInput && setupCommand) throw new Error('SKILL_INPUT_UNSUPPORTED');
+  if (modelInput && setupCommand) throw new SkillRunGuardError('SKILL_INPUT_UNSUPPORTED');
   // Use the SAME host account selector; a selected account must stay bound on
   // every continuation, including when --local-account precedes the command.
   const manifest = artifactForCache.parsedPackage;
@@ -10946,11 +10946,11 @@ const skillCommand = async (
     || !manifest.capabilities.includes('browser') || manifest.browserSession?.sessionClass !== 'protected-snapshot'
     || manifest.browserSession.manualAssist !== true
     || currentWorkspaceExecutionProfile() || modelInput || secretAccountSelector || grantedStdin !== null || Object.keys(grantedEnvironment).length)) {
-    throw Object.assign(new Error('BROWSER_RESUME_COMMAND_DENIED'), { code: 'BROWSER_RESUME_COMMAND_DENIED' });
+    throw new SkillRunGuardError('BROWSER_RESUME_COMMAND_DENIED');
   }
   if (controllerCommand && (!browserControllerEnabled(artifactForCache.parsedPackage)
     || Object.keys(grantedEnvironment).length || grantedStdin !== null)) {
-    throw Object.assign(new Error('BROWSER_CONTROLLER_COMMAND_DENIED'), { code: 'BROWSER_CONTROLLER_COMMAND_DENIED' });
+    throw new SkillRunGuardError('BROWSER_CONTROLLER_COMMAND_DENIED');
   }
   if (setupCommand && (Object.keys(grantedEnvironment).length || grantedStdin !== null)) {
     throw new Error("Команда настройки использует собственную signed-доставку. Запустите её через runtimeExecution без checkout grant.");
@@ -11026,7 +11026,7 @@ const skillCommand = async (
     const identity = resolution.localIdentity;
     if (!identity || !artifactForCache.parsedPackage.capabilities.includes(ACCOUNT_CAPABILITY) || cachedAdmission
       || setupCommand || controllerCommand) {
-      throw Object.assign(new Error("Cannot execute the selected portable account."), {code:"SKILL_SECRET_ACCOUNT_UNAVAILABLE"});
+      throw new SkillRunGuardError("SKILL_SECRET_ACCOUNT_UNAVAILABLE", "Cannot execute the selected portable account.");
     }
     executionContext.account = {
       id: secretAccountSelector.secretId, name: "Trelio", comment: "", providerRef: null,
@@ -23208,17 +23208,17 @@ if (isDirectModuleInvocation(import.meta.url) && process.argv[2] === "automatic-
       const command = process.argv[2];
       const accountSelectionFailed = command === "skill" && error instanceof SkillAccountSelectionError;
       // Keep direct CLI and old MCP behavior. Only this host can attest to a
-      // typed account failure. An arbitrary Error.code, a provider JSON frame
+      // typed host failure. An arbitrary Error.code, a provider JSON frame
       // or a provider exit never acquires the reserved outer exit status.
-      const accountDiagnostic = command === "skill" && process.env.TRELIO_BRIDGE_ACCOUNT_DIAGNOSTICS === "1"
-        && error instanceof SkillAccountError;
+      const negotiated = command === "skill" && process.env.TRELIO_BRIDGE_ACCOUNT_DIAGNOSTICS === "1";
+      const guardDiagnostic = negotiated && process.argv[3] === "run" && error instanceof SkillRunGuardError;
       const exitCode = accountSelectionFailed ? ACCOUNT_SETUP_REQUIRED_BRIDGE_EXIT
-        : accountDiagnostic ? ACCOUNT_DIAGNOSTIC_BRIDGE_EXIT : 1;
+        : guardDiagnostic || (negotiated && error instanceof SkillAccountError) ? ACCOUNT_DIAGNOSTIC_BRIDGE_EXIT : 1;
       // The preceding writer may omit LF. Start our final frame on its own
       // line. Account-selection refusals retain their exact recovery ABI.
       if (exitCode === ACCOUNT_DIAGNOSTIC_BRIDGE_EXIT
         || error instanceof ProcessDiagnosticError && error.details.operation === "skill_run") process.stderr.write("\n");
-      fail(formatBridgeCommandError(error, command), exitCode);
+      fail(guardDiagnostic ? error.code : formatBridgeCommandError(error, command), exitCode);
     })
     .then(async () => {
       if (process.argv[2] !== "finish") return;

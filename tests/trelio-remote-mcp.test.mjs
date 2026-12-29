@@ -2612,6 +2612,37 @@ const createStdioHarness = (callTool, options = {}) => {
   };
 };
 
+test("stdio skill cancellation records only the controller owner, once per interrupted call", async () => {
+  const seen = [];
+  const entered = Array.from({ length: 3 }, () => Promise.withResolvers());
+  let calls = 0;
+  const harness = createStdioHarness(async (_origin, _name, _args, { signal }) => {
+    entered[calls++].resolve();
+    return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+  }, { diagnosticReporter: {
+    record: (_name, _args, code, options) => seen.push({ code, evidence: options?.evidence }),
+    close: () => {},
+  } });
+  const request = { jsonrpc: "2.0", id: 1, method: "tools/call", params: {
+    name: "continue_trelio_workspace_action", arguments: { schemaVersion: 1, operation: "skill_run", parameters: {} },
+  } };
+  try {
+    harness.send(request);
+    await entered[0].promise;
+    harness.send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 1, reason: "PRIVATE" } });
+    await harness.waitForFrame(frame => frame.id === 1);
+    harness.send({ ...request, id: 2 });
+    await entered[1].promise;
+    harness.send({ ...request, id: 2 });
+    await entered[2].promise;
+    await harness.waitForFrame(frame => frame.id === 2);
+  } finally { await harness.close(); }
+  assert.deepEqual(seen, ["client_notification", "duplicate_request_id", "transport_closed"].map(reason => ({
+    code: "REMOTE_MCP_TOOL_CALL_CANCELLED", evidence: { kind: "skill_cancel", stage: "skill_run", reason, count: 1 },
+  })));
+  assert.doesNotMatch(JSON.stringify(harness.frames), /PRIVATE|client_notification|duplicate_request_id|transport_closed/u);
+});
+
 test("stdio startup trace preserves initialize frames and excludes request content", async () => {
   const phases = [];
   const harness = createStdioHarness(async () => { throw new Error("unexpected tool call"); }, {

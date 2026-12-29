@@ -41,7 +41,7 @@ import {
   HOST_RUNTIME_UPGRADE_REQUIRED_CODES, HostRuntimeRecoveryError, compatibleMcpSession,
   prepareHostRuntimeUpgrade, resolveHostRuntimeLoader, classifyHostRuntimeRecoveryFailure,
 } from "./trelio-host-runtime-recovery.mjs";
-import { readDiagnosticDetail } from "./trelio-diagnostic-observation.mjs";
+import { readDiagnosticDetail, rememberDiagnosticDetail } from "./trelio-diagnostic-observation.mjs";
 import { createAgentDiagnosticReporter } from "./trelio-agent-diagnostics.mjs";
 import { ProcessDiagnosticError, processDiagnosticEvidence } from "./trelio-process-diagnostics.mjs";
 import { spawn } from "node:child_process";
@@ -703,10 +703,13 @@ class RemoteMcpOAuthSetupRequiredError extends RemoteMcpHostError {
   }
 }
 
-const createCancellationError = () => new RemoteMcpHostError(
-  "REMOTE_MCP_TOOL_CALL_CANCELLED",
-  "Вызов Remote MCP отменён.",
-);
+const createCancellationError = reason => {
+  const error = new RemoteMcpHostError("REMOTE_MCP_TOOL_CALL_CANCELLED", "Вызов Remote MCP отменён.");
+  // Only the three owners of a live controller can attest why it was
+  // cancelled. Do not inspect notification text, request IDs or provider
+  // errors. Observation routing admits this detail only on skill_run.
+  return reason ? rememberDiagnosticDetail(error, { kind: "skill_cancel", stage: "skill_run", reason }) : error;
+};
 
 const normalizeAbortReason = (signal) => (
   signal?.reason instanceof Error
@@ -9346,7 +9349,7 @@ export const runStdioHost = async ({
         : message.params?.id;
       const activeController = activeToolCalls.get(requestId);
       if (activeController) {
-        activeController.abort(createCancellationError());
+        activeController.abort(createCancellationError("client_notification"));
         return;
       }
       if (runtimeDelegatePromise) await forwardToRuntimeDelegate(message);
@@ -9368,7 +9371,7 @@ export const runStdioHost = async ({
     if (controller) {
       // Duplicate live JSON-RPC ids are invalid. Cancelling the older call is
       // safer than allowing one future notification to target two listeners.
-      activeToolCalls.get(message.id)?.abort(createCancellationError());
+      activeToolCalls.get(message.id)?.abort(createCancellationError("duplicate_request_id"));
       activeToolCalls.set(message.id, controller);
     }
     if (message?.jsonrpc === "2.0" && message.method === "initialize") {
@@ -9455,7 +9458,7 @@ export const runStdioHost = async ({
   const closingTransfers = bridgeTransfers().closeTransfers(transferOnConnection(browserConnectionId));
   const closingPluginPreservation = pluginPreservation?.close();
   for (const controller of activeToolCalls.values()) {
-    controller.abort(createCancellationError());
+    controller.abort(createCancellationError("transport_closed"));
   }
   // A manual OAuth handoff has already answered its tools/call. Its listener
   // still belongs to this transport, so close it explicitly on EOF as well.

@@ -83,6 +83,14 @@ const LEGACY_SKILL_REASONS = [
 // stage alone is insufficient: ACCOUNT_NOT_BOUND also occurs during edits.
 const LEGACY_ACCOUNT_REASONS = ["ACCOUNT_SETUP_REQUIRED", "ACCOUNT_SELECTION_REQUIRED", "ACCOUNT_NOT_BOUND"];
 const compatibleDetail = (detail, selected, code) => {
+  if (detail.kind === "skill_guard" && !selected.skillGuardReasons.has(detail.reason)) return null;
+  if (detail.kind === "skill_cancel" && !selected.skillCancelReasons.has(detail.reason)) return null;
+  if (detail.kind === "bridge_transport" && !selected.bridgeTransportReasons.has(detail.reason)) return null;
+  // A visual-v1 receiver understands the refusal but rejects an extra key.
+  // Project a new object so replay against an upgraded receiver retains HTTP.
+  if (detail.kind === "visual_http" && !selected.detailKinds.has("visual_http")) {
+    detail = { kind: "visual", stage: detail.stage, reason: detail.reason, count: detail.count };
+  }
   if (detail.kind === "account" && (!selected.accountStages.has(detail.stage)
     || !selected.accountReasons.has(detail.reason))) return null;
   if (detail.kind === "visual" && code.startsWith("TRELIO_SKILL_RUNTIME_EXIT_") && !selected.detailKinds.has("visual")) {
@@ -145,7 +153,8 @@ export const createObservationTransport = ({ fetchImpl = fetch, readToken = read
           throw new DeliveryError("delivery_rejected", false, deliveryDetail(context, "loss_catalog_invalid"));
         }
         if (["tools", "operations", "validationFields", "detailEvidenceKinds", "detailSkillReasons",
-          "detailAccountStages", "detailAccountReasons"].some(key => data[key] !== undefined &&
+          "detailAccountStages", "detailAccountReasons", "detailSkillGuardReasons", "detailSkillCancelReasons",
+          "detailBridgeTransportReasons"].some(key => data[key] !== undefined &&
           (!Array.isArray(data[key]) || data[key].length > 2000 ||
             ["tools", "operations", "validationFields"].includes(key) && !data[key].includes("unknown") ||
             data[key].some(value => typeof value !== "string")))) {
@@ -171,6 +180,12 @@ export const createObservationTransport = ({ fetchImpl = fetch, readToken = read
             .filter(kind => contract.detailEvidence.kinds.includes(kind))),
           skillReasons: new Set((data.detailSkillReasons ?? LEGACY_SKILL_REASONS)
             .filter(reason => contract.detailEvidence.skillReasons.includes(reason))),
+          skillGuardReasons: new Set((data.detailSkillGuardReasons ?? [])
+            .filter(reason => contract.detailEvidence.skillGuardReasons.includes(reason))),
+          skillCancelReasons: new Set((data.detailSkillCancelReasons ?? [])
+            .filter(reason => contract.detailEvidence.skillCancelReasons.includes(reason))),
+          bridgeTransportReasons: new Set((data.detailBridgeTransportReasons ?? [])
+            .filter(reason => contract.detailEvidence.bridgeTransportReasons.includes(reason))),
           expires: Date.now() + 300000 };
       } else {
         await discardBody(response);

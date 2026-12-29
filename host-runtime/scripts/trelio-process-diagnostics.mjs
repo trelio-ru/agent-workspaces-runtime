@@ -31,10 +31,15 @@ const codes = new Set(PROCESS_DIAGNOSTIC_CODES);
 // These refinements use the negotiated skill vocabulary. The original
 // process vocabulary predates skill reason negotiation and is closed.
 const telegramSkillMessages = Object.freeze({
+  TELEGRAM_ACCOUNT_REMOVED: 'Аккаунт Telegram удалён.',
+  TELEGRAM_CHAT_RESOLUTION_FAILED: 'Не удалось определить чат Telegram.',
+  TELEGRAM_BOOTSTRAP_FAILED: 'Не удалось подготовить окружение Telegram.',
   TELEGRAM_LOCAL_SESSION_BUSY: 'Локальная сессия Telegram занята другим процессом.',
   TELEGRAM_SESSION_REVOKED: 'Сессия Telegram отозвана.',
   SKILL_ARGUMENTS_INVALID: 'Неверные аргументы команды Telegram.',
   SKILL_DEPENDENCY_MISSING: 'Не найдена зависимость навыка Telegram.',
+  SKILL_HOST_CONTEXT_INVALID: 'Неверное окружение для запуска навыка Telegram.',
+  SKILL_AUTHENTICATION_REQUIRED: 'Требуется авторизация для запуска навыка Telegram.',
   SKILL_ACCESS_DENIED: 'Нет доступа к ресурсу навыка Telegram.',
   SKILL_FILE_NOT_FOUND: 'Не найден файл навыка Telegram.',
   SKILL_PROCESS_START_FAILED: 'Не удалось запустить дочерний процесс навыка Telegram.',
@@ -81,6 +86,16 @@ const telegramSetupMessages = Object.freeze({
   TELEGRAM_WINDOWS_NATIVE_FAILURE: 'Процесс Telegram завершился с native-ошибкой Windows.',
 });
 const TELEGRAM_EXACT_READ_CODE = "TELEGRAM_EXACT_READ_UNAVAILABLE";
+// The signed bootstrapper emits these exact pairs. Older releases may
+// carry only the outer code. Never infer an installation error from that
+// code alone, from pip output or from a provider-supplied telemetry label.
+const bootstrapPairs = [
+  ["venv", "creation_failed"],
+  ...["build_tools", "provider_sdk"].flatMap(stage =>
+    ["registry_unavailable", "install_failed", "timeout", "launch_failed"].map(reason => [stage, reason])),
+].map(([stage, reason]) => ({ stage, reason, code: "TELEGRAM_BOOTSTRAP_" + stage.toUpperCase() + "_" + reason.toUpperCase() }));
+export const telegramBootstrapReason = details =>
+  bootstrapPairs.find(pair => pair.stage === details?.stage && pair.reason === details?.reason)?.code;
 export const TELEGRAM_EXACT_READ_MESSAGE = "Точное сообщение Telegram не получено. Сверьте исходную ссылку, доступ к чату и соответствие внешнего ID нативному ID сообщения.";
 export const isTelegramExactRead = (skillId, args) => skillId === "telegram-mtproto"
   && args?.[0] === "read"
@@ -135,6 +150,9 @@ const safeDetails = (code, value = {}) => ({
   ...(causeCodes.has(value.causeCode) || value.causeCode === "UNKNOWN" ? { causeCode: value.causeCode } : {}),
   ...(signals.has(value.signal) ? { signal: value.signal } : {}),
   ...(code.startsWith('TRELIO_SKILL_RUNTIME_EXIT_') && typeof value.providerCode === 'string' && Object.hasOwn(telegramSetupMessages, value.providerCode) ? { providerCode: value.providerCode } : {}),
+  ...(code.startsWith("TRELIO_SKILL_RUNTIME_EXIT_") && value.operation === "skill_run"
+    && value.providerCode === "TELEGRAM_BOOTSTRAP_FAILED" && bootstrapPairs.some(pair => pair.code === value.bootstrapReason)
+    ? { bootstrapReason: value.bootstrapReason } : {}),
   ...(code.startsWith('TRELIO_SKILL_RUNTIME_EXIT_') && value.providerCode === 'TELEGRAM_RATE_LIMITED'
     && Number.isSafeInteger(value.retryAfterSeconds) && value.retryAfterSeconds >= 0 && value.retryAfterSeconds <= 86400 * 365
     ? { retryAfterSeconds: value.retryAfterSeconds } : {}),
@@ -142,6 +160,15 @@ const safeDetails = (code, value = {}) => ({
     && value.exitCode === 2 && value.providerCode === TELEGRAM_EXACT_READ_CODE
     ? telegramExactReadDetails(value.diagnostic) : {}),
 });
+
+// Raised only by pre-dispatch checks in this host. Matching an arbitrary
+// Error.code would also trust provider-controlled errors and nested CLIs.
+export class SkillRunGuardError extends Error {
+  constructor(code, message = code) {
+    super(message);
+    this.code = code;
+  }
+}
 
 export class ProcessDiagnosticError extends Error {
   constructor(diagnosticCode, message, details = {}) {
@@ -176,11 +203,12 @@ const parseSkillFrame = (pipe) => {
 };
 const parseSkillRefusal = (stderr, validateDiagnostic) => {
   const raw = parseSkillFrame(stderr);
-  if (raw?.ok !== false || typeof raw.code !== "string") return null;
+  if (raw?.ok !== false || raw.success === true || raw.state === "success" || typeof raw.code !== "string") return null;
   // The private worker also imports this module in isolation. The skill
   // bridge supplies the shared validator. Without it the newer portable
   // envelope cannot add a reason to a protected Telegram operation.
-  if (raw.code.startsWith("SKILL_") && !validateDiagnostic?.(raw.diagnostic, raw.code)) return null;
+  if ((raw.code.startsWith("SKILL_") || ["TELEGRAM_ACCOUNT_REMOVED", "TELEGRAM_CHAT_RESOLUTION_FAILED", "TELEGRAM_BOOTSTRAP_FAILED"].includes(raw.code))
+    && (!validateDiagnostic?.(raw.diagnostic, raw.code) || raw.details?.diagnostic?.contract === "trelio.skill-diagnostic/v1")) return null;
   return raw;
 };
 
@@ -191,8 +219,7 @@ const parseSkillRefusal = (stderr, validateDiagnostic) => {
 export const grantedSkillExitError = (exitCode, pipe, validateDiagnostic) => {
   const failure = skillRuntimeExitError(exitCode);
   const frame = parseSkillRefusal(pipe, validateDiagnostic);
-  if (frame?.code.startsWith("SKILL_") && frame.success !== true && frame.state !== "success"
-      && frame.details?.diagnostic === undefined) {
+  if (frame?.code.startsWith("SKILL_") && frame.details?.diagnostic === undefined) {
     failure.details.grantedSkillReason = frame.code;
   }
   return failure;
@@ -205,7 +232,7 @@ export const grantedSkillExitError = (exitCode, pipe, validateDiagnostic) => {
 const legacyErrorAdapters = new Set(["gosuslugi", "t-bank", "whatsapp-web", "gas-pravosudie", "vk-ads"]);
 export const failedSkillFrame = (pipe, skillId) => {
   const raw = parseSkillFrame(pipe);
-  if (!raw || raw.success === true) return null;
+  if (!raw || raw.success === true || raw.state === "success") return null;
   if (raw.ok === false) return raw;
   if (raw.ok !== undefined) return null;
   if (raw.state === "error" && (raw.schemaVersion === 1 ||
@@ -228,8 +255,12 @@ export const skillOutputFailureCode = stdout => {
 
 export const skillExactReadExitError = (exitCode, stderr, validateDiagnostic) => {
   const fallback = skillRuntimeExitError(exitCode);
-  if (exitCode !== 2) return fallback;
+  if (!Number.isSafeInteger(exitCode) || exitCode < 1) return fallback;
   const raw = parseSkillRefusal(stderr, validateDiagnostic);
+  // A missing interpreter/dependency can stop the adapter before its normal
+  // exit-2 handler. Accept a complete portable refusal there, but never
+  // attribute a lookup or a legacy Telegram code to another exit bucket.
+  if (exitCode !== 2) return raw?.code.startsWith("SKILL_") ? telegramOperationalFailure(fallback, raw) : fallback;
   // The session can fail before lookup. Preserve the same reviewed
   // operational refusal as other Telegram commands without manufacturing
   // a lookup stage or adopting an untrusted diagnostic from the child.
@@ -275,6 +306,7 @@ const telegramOperationalFailure = (fallback, raw) => {
   const { exitCode } = fallback.details;
   return new ProcessDiagnosticError(fallback.diagnosticCode, telegramSetupMessages[providerCode], {
     operation: 'skill_run', exitCode, providerCode,
+    bootstrapReason: providerCode === "TELEGRAM_BOOTSTRAP_FAILED" ? telegramBootstrapReason(raw.details) : undefined,
     retryAfterSeconds: raw.details?.diagnostic?.retryAfterSeconds,
   });
 };
@@ -325,12 +357,19 @@ export const parseProcessDiagnostic = (stderr, { completedSkillRun = false, gran
 // Called only after the trusted constructor/final-frame parser has projected
 // safeDetails. The primary exit bucket remains unchanged; a provider reason
 // explains it without exporting any provider payload or authorizing a replay.
-export const processDiagnosticEvidence = details => ({
-  kind: (details.grantedSkillReason || Object.hasOwn(telegramSkillMessages, details.providerCode)) ? "skill" : "process",
-  stage: stages.has(details.hookStage) ? details.hookStage
-    : details.operation === "skill_run" ? "skill_run" : "unknown",
-  // The local process ABI spells an unclassified errno as UNKNOWN; telemetry
-  // has one lowercase unknown sentinel. Preserve stage coverage in that case.
-  reason: details.grantedSkillReason ?? details.providerCode
-    ?? (details.causeCode === "UNKNOWN" ? undefined : details.causeCode) ?? details.signal ?? "unknown",
-});
+export const processDiagnosticEvidence = details => {
+  // Keep the public exact-read and bootstrap codes intact. Only negotiated
+  // skill observations distinguish a validated mismatch from a failed lookup.
+  const mismatch = details.providerCode === TELEGRAM_EXACT_READ_CODE && details.diagnostic?.stage === "reference_validation"
+    && details.diagnostic.category === "reference_mismatch";
+  return {
+    kind: (mismatch || details.grantedSkillReason || Object.hasOwn(telegramSkillMessages, details.providerCode)) ? "skill" : "process",
+    stage: stages.has(details.hookStage) ? details.hookStage
+      : details.operation === "skill_run" ? "skill_run" : "unknown",
+    // The local process ABI spells an unclassified errno as UNKNOWN; telemetry
+    // has one lowercase unknown sentinel. Preserve stage coverage in that case.
+    reason: details.grantedSkillReason ?? details.bootstrapReason
+      ?? (mismatch ? "TELEGRAM_EXACT_REFERENCE_MISMATCH" : details.providerCode)
+      ?? (details.causeCode === "UNKNOWN" ? undefined : details.causeCode) ?? details.signal ?? "unknown",
+  };
+};
