@@ -671,6 +671,29 @@ for (const reasonCode of ["target_url_changed", "target_document_unavailable", "
     assert.equal(f.chromeCalls, 1);
   });
 }
+test("a refusal after native tab selection never repeats selection or opens a different profile", async () => {
+  for (const reply of [
+    { status: "failed", reasonCode: "tab_selection_failed" },
+    { status: "failed", reasonCode: "target_url_changed" },
+    { status: "failed", reasonCode: "field_not_found" },
+    { status: "failed", reasonCode: "field_value_unsettable" },
+    { status: "unavailable", reasonCode: "accessibility_unavailable" },
+  ]) {
+    const f = fixture({ ...reply, tabSelectionAttempted: true });
+    await assert.rejects(prepareSecretBrowserSession(f.args), error => {
+      assert.equal(error.preflight, true);
+      assert.equal(error.reasonCode, ["tab_selection_failed", "accessibility_unavailable"].includes(reply.reasonCode)
+        ? "target_url_changed" : reply.reasonCode);
+      assert.ok(!error.message.includes(targetUrl));
+      return true;
+    });
+    assert.deepEqual(f.requests.map(r => r.command), ["prepare"]);
+    assert.ok(f.closed);
+    assert.equal(f.chromePreflights, 0);
+    assert.equal(f.chromeCalls, 0);
+  }
+});
+
 test("an unobserved native document requires a fresh native-window check before repeating preflight", async () => {
   const f = fixture({ status: "failed", reasonCode: "target_document_unavailable" });
   delete f.args.context.browserSteps[0].submitSelector;
@@ -862,11 +885,11 @@ for (const mode of ["auto", "embedded"]) {
 }
 
 // Keep all production waits in the synthetic tree. Its last missing field
-// consumes the full readiness interval *after* four Chrome accessibility
+// consumes the full readiness interval *after* seven Chrome accessibility
 // rescans. Compilation and fixture execution are sequential child processes,
 // so the test must also leave time to stage sources and remove the binary.
 const axCompileMs = 120_000;
-const axFixtureMs = 45_000 + 4 * 2_500 + 30_000;
+const axFixtureMs = 45_000 + 7 * 2_500 + 30_000;
 test("macOS production resolver binds explicit nested documents and rejects stale native objects", {
   skip: process.platform !== "darwin", timeout: axCompileMs + axFixtureMs + 30_000,
 }, async () => {
@@ -891,7 +914,7 @@ test("macOS production resolver binds explicit nested documents and rejects stal
       section("func matchesField(", "final class Session {"),
       "final class Session {",
       "static func trust(_ app: NSRunningApplication, _ requirement: SecRequirement) -> Bool { return app.validSignature }",
-      section("    static func documents(", "    init(_ request: Request) throws {"),
+      section("    static func documents(", "    init(_ request: Request, selectingTab: () -> Void) throws {"),
       "}",
     ].join("\n"));
     assert.notEqual(code, fixtureSource);
@@ -1147,7 +1170,7 @@ test("macOS background window discovery never activates or raises the client", a
   const source = await fs.readFile(new URL("../host-runtime/scripts/native-secret-browser/SecretBrowser.swift", import.meta.url), "utf8");
   assert.match(source, /kAXMainWindowAttribute/u);
   assert.match(source, /kAXFocusedWindowAttribute/u);
-  assert.match(source, /applicationDocuments\(source\.ax, chrome: source\.chrome\)/u);
+  assert.match(source, /applicationDocuments\(source\.ax, chrome: source\.chrome,/u);
   assert.doesNotMatch(source, /\.(?:activate|unhide|hide)\s*\(|kAXRaiseAction/u);
 });
 
@@ -1250,6 +1273,7 @@ while let line = readLine() {
   else if line.contains("bad-owner") { reply("unavailable", "access_required", accessOwner: "CANARY-owner") }
   else if line.contains("wrong-status") { reply("ready", accessOwner: "codex") }
   else if line.contains("denied") { reply("unavailable", "access_required", accessOwner: "chatgpt") }
+  else if line.contains("prepare") || line.contains("fill") { reply("failed", "tab_selection_failed", tabSelectionAttempted: true) }
   else if line.contains("ambiguous") { reply("failed", "field_ambiguous", ambiguity: .frame) }
   else if line.contains("valid") { reply("failed", "timeout", WalkDiagnostic(stage: .documentDiscovery, limit: .nodeCount)) }
   else { let raw = #"{"status":"failed","reasonCode":"timeout","diagnostic":{"stage":"document_discovery","limit":"deadline","url":"CANARY-private-detail"}}"#; FileHandle.standardOutput.write(Data(raw.utf8)); FileHandle.standardOutput.write(Data([10])) }
@@ -1258,11 +1282,14 @@ while let line = readLine() {
     const main = path.join(directory, "main.swift"), executable = path.join(directory, "fixture");
     await fs.writeFile(main, code);
     await promisify(execFile)("/usr/bin/swiftc", [main, "-o", executable], { timeout: 120_000 });
-    for (const command of ["valid", "extra", "chrome", "client", "bad-app", "failed-app", "bad-owner", "wrong-status", "denied", "ambiguous"]) {
+    for (const command of ["valid", "extra", "chrome", "client", "bad-app", "failed-app", "bad-owner", "wrong-status", "denied", "ambiguous", "prepare", "fill"]) {
       const channel = openNativeSecretBrowserChannel({ executable });
       try {
         if (command === "valid") assert.deepEqual(await channel.request({ command }), {
           status: "failed", reasonCode: "timeout", diagnostic: { stage: "document_discovery", limit: "node_count" },
+        });
+        else if (command === "prepare") assert.deepEqual(await channel.request({ command }), {
+          status: "failed", reasonCode: "tab_selection_failed", tabSelectionAttempted: true,
         });
         else if (command === "ambiguous") assert.deepEqual(await channel.request({ command }), {
           status: "failed", reasonCode: "field_ambiguous", diagnostic: { stage: "frame" },
@@ -1811,13 +1838,24 @@ test("signed Chrome fills an anonymous split PIN by row and by observed centers"
   const { X509Certificate } = await import("node:crypto");
   const { once } = await import("node:events");
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "private-chrome-pin-"));
-  let server, chrome, session;
+  const { observeVisualForeground } = await import("./fixtures/visual-foreground.mjs");
+  const { backgroundPersistentLaunchOptions } = await import("../host-runtime/scripts/trelio-browser-session.mjs");
+  let server, chrome, session, closed, observer;
+  // Only the disposable fixture controls its Chrome process. This pipe
+  // creates the synthetic tabs and closes the fixture, never selects the target,
+  // inspects the form, provides tab IDs to Fippo or injects a value.
+  let sequence = 0;
+  const send = (method, params = {}) => {
+    chrome.stdio[3].write(JSON.stringify({ id: ++sequence, method, params }) + "\0");
+  };
   const stop = async () => {
     if (chrome && chrome.exitCode === null && !chrome.signalCode) {
-      const closed = once(chrome, "close");
-      chrome.kill();
+      send("Browser.close");
+      if (!await Promise.race([closed, delay(8000, null, { ref: false })])) chrome.kill();
       await closed;
     }
+    await observer?.close();
+    observer = null;
   };
   try {
     const key = path.join(directory, "key"), cert = path.join(directory, "cert");
@@ -1825,18 +1863,42 @@ test("signed Chrome fills an anonymous split PIN by row and by observed centers"
       "-subj", "/CN=127.0.0.1", "-keyout", key, "-out", cert]);
     const leaf = await fs.readFile(cert);
     const spki = new X509Certificate(leaf).publicKey.export({ type: "spki", format: "der" });
-    let geometry, submitted, attempts = 0;
+    const other = Promise.withResolvers();
+    let currentForm, geometry, submitted, hidden, shown, pendingHidden, attempts = 0;
     server = createServer({ key: await fs.readFile(key), cert: leaf }, async (req, res) => {
-      if (req.url === "/geometry") {
+      if (req.url === "/hidden") {
+        if (--pendingHidden === 0) hidden.resolve(true);
+      }
+      else if (req.url === "/shown") shown.resolve(true);
+      else if (req.url === "/geometry") {
         let locator = "";
         for await (const chunk of req) locator += chunk;
-        geometry.resolve(locator);
+        // A delayed layout notification from the prior page can arrive
+        // after its synthetic edits have already been removed.
+        if (req.headers.referer === currentForm) geometry.resolve(locator);
       } else if (["/accepted", "/rejected"].includes(req.url)) {
         attempts++;
         submitted.resolve(req.url === "/accepted");
+      } else if (req.url.endsWith("?other")) {
+        // Same origin and pathname. A match that discards the query
+        // would mistake this selected tab for the intended hidden one.
+        res.setHeader("content-type", "text/html");
+        res.end("<title>Login</title><main>Other tab</main>");
+        other.resolve(true);
+        return;
       } else if (req.url.startsWith("/pin")) {
         res.setHeader("content-type","text/html");
-        res.end(codeForm(req.url === "/pin2" ? "<input type=text>" : ""));
+        res.end(codeForm(req.url === "/pin2" ? "<input type=text>" : "") + `
+          <title>Login</title><script>
+            // An inactive page can start with a 0x0 viewport. Cancel
+            // its pending resize callback until it actually becomes visible.
+            removeEventListener("resize", settled);
+            clearTimeout(timer);
+            if (document.hidden) fetch("/hidden");
+            addEventListener("visibilitychange", () => {
+              if (!document.hidden && !inputs) { fetch("/shown"); report(); }
+            });
+          </script>`);
         return;
       }
       res.end();
@@ -1844,37 +1906,72 @@ test("signed Chrome fills an anonymous split PIN by row and by observed centers"
     server.listen(0, "127.0.0.1");
     await once(server, "listening");
     const targetOrigin = "https://127.0.0.1:" + server.address().port;
-    for (const index of [1, 2]) {
+    const { args } = backgroundPersistentLaunchOptions(path.join(directory, "profile"));
+    chrome = spawn("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", [
+      ...args, "--disable-features=ChromeWhatsNewUI",
+      "--ignore-certificate-errors-spki-list=" + createHash("sha256").update(spki).digest("base64"),
+    ], { stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] });
+    closed = once(chrome, "close");
+    chrome.stdio[4].resume();
+    send("Target.createTarget", { url: targetOrigin + "/pin1?other", background: true, newWindow: true, focus: false });
+    assert.ok(await Promise.race([other.promise, delay(15000, false, { ref: false })]), "other tab loaded");
+    // Observe the whole supported operation on an already open browser,
+    // separately from launching a test process. A test-owned foreground
+    // window could conceal an accidental application activation.
+    observer = await observeVisualForeground(t.signal);
+    const frontPid = Number((await promisify(execFile)("/usr/bin/swift", ["-e",
+      "import AppKit; print(NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0)"])).stdout);
+    assert.ok(frontPid > 0 && frontPid !== chrome.pid, "fixture must begin behind another application");
+    for (const index of [1, 2, 3]) {
       geometry = Promise.withResolvers();
       submitted = Promise.withResolvers();
       const targetUrl = targetOrigin + "/pin" + index;
+      currentForm = targetUrl;
       const targetUrlSha256 = createHash("sha256").update(targetUrl).digest("hex");
-      chrome = spawn("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", [
-        "--user-data-dir=" + path.join(directory, "profile" + index), "--no-first-run", "--no-default-browser-check",
-        "--disable-features=ChromeWhatsNewUI", targetUrl,
-        "--disable-background-networking", "--ignore-certificate-errors-spki-list=" + createHash("sha256").update(spki).digest("base64"),
-      ], { stdio: "ignore" });
-      const centers = await Promise.race([geometry.promise, delay(15000, null, { ref: false })]);
-      assert.ok(centers, "the empty local form must load");
+      hidden = Promise.withResolvers();
+      shown = Promise.withResolvers();
+      pendingHidden = index === 3 ? 2 : 1;
+      for (let copy = 0; copy < pendingHidden; copy++) {
+        send("Target.createTarget", { url: targetUrl, background: true, focus: false });
+      }
+      assert.ok(await Promise.race([hidden.promise, delay(15000, null, { ref: false })]), "the form starts in an inactive tab");
+      let centers;
       t.diagnostic("Checking layout " + index);
       const prepare = selector => prepareSecretBrowserSession({ directory, ensurePrivateDirectory, targetUrl, mode: "embedded",
         context: { ...context, fieldKeys: ["password"], targetOrigin, targetUrlSha256, browserSteps: [
           { targetOrigin, targetUrlSha256, fields: [{ fieldKey: "password", selector }] },
         ] } });
+      if (index === 3) {
+        // Identical URLs in two inactive tabs must be rejected before
+        // selecting either. No native URL or contents appear in a receipt.
+        await assert.rejects(prepare("cells:4"), error =>
+          error.preflight && error.reasonCode === "field_ambiguous" && /вкладку/u.test(error.message));
+        assert.equal(await Promise.race([shown.promise, delay(250, false)]), false);
+        assert.equal(attempts, 2);
+        observer.assertUnchanged("ambiguous targets must never take focus");
+        continue;
+      }
       // The extra anonymous edit makes a row-only plan ambiguous. No
       // credential crosses that preflight. Use the four observed centers.
       if (index === 2) {
         await assert.rejects(prepare("cells:4"), error =>
           error.preflight && error.reasonCode === "field_ambiguous" && /centers:/u.test(error.message));
         assert.equal(attempts, 1);
+        centers = await Promise.race([geometry.promise, delay(5000, null, { ref: false })]);
+        assert.ok(centers, "only a visible, still empty form can report usable geometry");
+        shown = Promise.withResolvers();
       }
       session = await prepare(index === 1 ? "cells:4" : centers);
       assert.equal(session.surface, "embedded");
+      assert.equal(session.application, "chrome");
+      assert.ok(await Promise.race([shown.promise, delay(5000, null, { ref: false })]), "the exact tab became visible before delivery");
+      observer.assertUnchanged("tab selection must leave the foreground application untouched");
       assert.deepEqual(await session.fill({ secretValues: { password: "0731" } }), { outcome: "succeeded" });
       assert.equal(await Promise.race([submitted.promise, delay(5000, false, { ref: false })]), true);
       assert.equal(attempts, index);
+      await delay(250);
+      observer.assertUnchanged("protected fill must never take focus, even transiently");
       await session.close(); session = null;
-      await stop();
     }
   } finally {
     await session?.close();

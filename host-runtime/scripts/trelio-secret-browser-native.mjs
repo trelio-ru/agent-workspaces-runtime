@@ -125,6 +125,7 @@ const nativeDocumentRecoveryHint = (canRetrySameTab) => {
   // preflight. This guidance cannot admit a new tab or authorize replay after fill.
   return "Проверьте уже открытую исходную вкладку через нативное управление окном браузера. "
     + "Для Chrome на macOS чтение вкладки через расширение само по себе не подтверждает, что страницу видно через Accessibility. "
+    + "Для выбора фоновой вкладки Chrome на Mac нужен доступ к Chrome в разделе «Конфиденциальность и безопасность» → «Автоматизация». "
     + "Если нативное управление через клиент недоступно, попросите показать ту же вкладку в окне браузера. "
     + "Повторите проверку один раз, только если страница теперь видна в исходном окне и её точный адрес совпадает. "
     + "Сохраните исходную вкладку и профиль, не считывайте значения полей.";
@@ -457,7 +458,9 @@ export const openNativeSecretBrowserChannel = ({ executable, platform = process.
     // The permission owner is only meaningful for the dedicated probe or
     // an explicit AX refusal. Never accept it as the chosen browser.
     // No arbitrary child detail is reflected into a tool error or audit event.
-    if (!reply || Object.keys(reply).some((key) => !["status", "reasonCode", "diagnostic", "application", "accessOwner"].includes(key))) return fail();
+    if (!reply || Object.keys(reply).some((key) => !["status", "reasonCode", "diagnostic", "application", "accessOwner", "tabSelectionAttempted"].includes(key))) return fail();
+    if (reply.tabSelectionAttempted !== undefined && (reply.tabSelectionAttempted !== true
+      || !["failed", "unavailable"].includes(reply.status) || pending.command !== "prepare" || platform !== "darwin")) return fail();
     if (reply.accessOwner !== undefined && (!ACCESS_OWNERS.has(reply.accessOwner)
       || !(reply.status === "granted" || (reply.status === "unavailable" && reply.reasonCode === "access_required")))) return fail();
     try { nativeTraversalDiagnostic(reply); nativeApplicationKind(reply); } catch { return fail(); }
@@ -472,7 +475,7 @@ export const openNativeSecretBrowserChannel = ({ executable, platform = process.
       if (closed || pending) return reject(new SecretBrowserFillError("Нативный browser transport закрыт."));
       const message = JSON.stringify(payload) + "\n";
       if (Buffer.byteLength(message) > MAX_PROTOCOL_BYTES) return reject(new SecretBrowserFillError("Browser request превышает лимит."));
-      pending = { resolve, reject, timer: setTimeout(fail, timeoutMs) };
+      pending = { resolve, reject, command: payload.command, timer: setTimeout(fail, timeoutMs) };
       child.stdin.write(message);
     }),
     close: () => { fail(); return exited; },
@@ -628,6 +631,9 @@ const prepareSecretBrowserSessionInternal = async ({
       // continue to bound the one allowed fill on this same channel.
       channel = openChannel({ executable, platform, timeoutMs: BROWSER_PREFLIGHT_TIMEOUT_MS });
       ready = await channel.request({ command: "prepare", clientFamily: binding.clientFamily, steps });
+      // A tab selection can have succeeded even if the subsequent tree
+      // or control check failed. Do not repeat it or change browser profile.
+      if (ready.tabSelectionAttempted) break;
       const discoveryPending = (ready.status === "unavailable" && ready.reasonCode === "accessibility_unavailable")
         || (ready.status === "failed" && ready.reasonCode === "target_document_unavailable");
       const transientField = ready.status === "failed"
@@ -646,6 +652,12 @@ const prepareSecretBrowserSessionInternal = async ({
       await waitWithinTrelioCall((discoveryPending ? 500 : 200) * (attempt + 1));
     }
     const traversalDiagnostic = nativeTraversalDiagnostic(ready);
+    if (ready.reasonCode === "tab_selection_failed" || (ready.tabSelectionAttempted && ready.status === "unavailable")) {
+      throw new SecretBrowserFillError(
+        "Не удалось подтвердить выбранную вкладку Chrome и её адрес. Секрет не запрошен. Проверьте исходную вкладку без чтения полей. Не повторяйте ввод автоматически.",
+        "target_url_changed",
+      );
+    }
     if (ready.status === "unavailable" && NATIVE_UNAVAILABLE.has(ready.reasonCode)) {
       throw new EmbeddedBrowserUnavailable(ready.reasonCode, { canRetrySameTab, accessOwner: ready.accessOwner });
     }
@@ -659,7 +671,7 @@ const prepareSecretBrowserSessionInternal = async ({
       // These two value-free misses may select a new isolated Chrome surface:
       // Chrome still has to verify its own exact URL and all fields before
       // the one-use grant is consumed. Ambiguity/write errors stay terminal.
-      if (!boundPlan && mode === "auto" && ready.status === "failed"
+      if (!ready.tabSelectionAttempted && !boundPlan && mode === "auto" && ready.status === "failed"
         && NATIVE_PREFLIGHT_CHROME_RETRY.has(reasonCode)) {
         await channel.close();
         channel = null;

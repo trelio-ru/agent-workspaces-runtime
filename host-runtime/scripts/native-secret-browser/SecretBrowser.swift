@@ -68,9 +68,10 @@ struct Request: Decodable {
     let values: [String: String]?
 }
 func reply(_ status: String, _ reason: String? = nil, _ diagnostic: WalkDiagnostic? = nil,
-           application: String? = nil, accessOwner: String? = nil, ambiguity: AmbiguousTarget? = nil) {
+           application: String? = nil, accessOwner: String? = nil, ambiguity: AmbiguousTarget? = nil, tabSelectionAttempted: Bool = false) {
     var object: [String: Any] = ["status": status]
     if let reason = reason { object["reasonCode"] = reason }
+    if tabSelectionAttempted { object["tabSelectionAttempted"] = true }
     if let application = application { object["application"] = application }
     if let accessOwner = accessOwner { object["accessOwner"] = accessOwner }
     if let ambiguity = ambiguity { object["diagnostic"] = ["stage": ambiguity.rawValue] }
@@ -246,6 +247,7 @@ final class Session {
     var button: AXUIElement?
     var used = false
     let requirement: SecRequirement
+    let selectedTab: ChromeTab?
 
     static func trust(_ application: NSRunningApplication, _ requirement: SecRequirement) -> Bool {
         var code: SecCode?
@@ -275,14 +277,14 @@ final class Session {
         try budget.check(nodes.count)
         return found
     }
-    static func applicationDocuments(_ application: AXUIElement, chrome: Bool = false) throws -> [AXUIElement] {
+    static func applicationDocuments(_ application: AXUIElement, chrome: Bool = false, additionalWindows: [AXUIElement] = []) throws -> [AXUIElement] {
         // Application children and window attributes are independent AX views.
         // Chrome can expose the form's window in AXWindows without exposing it
         // through AXChildren or marking it main/focused. An inactive Electron
         // client can instead expose only AXMainWindow or AXFocusedWindow.
         // Read each view without changing focus, then use the same document
         // identity, exact URL and control checks for every window.
-        var roots = [application]
+        var roots = [application] + additionalWindows
         roots.append(contentsOf: attribute(application, kAXWindowsAttribute) as? [AXUIElement] ?? [])
         for key in [kAXMainWindowAttribute, kAXFocusedWindowAttribute] {
             if let window = elementAttribute(application, key as String) {
@@ -294,12 +296,14 @@ final class Session {
         // two independent tabs at the same URL must remain ambiguous.
         return try documentCandidates(roots, chrome: chrome)
     }
-    static func selectDocument(_ sources: [(ax: AXUIElement, chrome: Bool)], step: Step, needsPress: Bool) throws -> (Int, AXUIElement) {
-        func discover() throws -> (match: (index: Int, document: AXUIElement)?, exposed: Bool) {
+    static func selectDocument(_ sources: [(ax: AXUIElement, chrome: Bool)], step: Step, needsPress: Bool,
+                               recoverTab: () throws -> (index: Int, windows: () -> [AXUIElement])? = { nil }) throws -> (Int, AXUIElement) {
+        func discover(selected: Int? = nil, windows: [AXUIElement] = []) throws -> (match: (index: Int, document: AXUIElement)?, exposed: Bool) {
             var found: (index: Int, document: AXUIElement)?
             var exposed = false
             for (index, source) in sources.enumerated() {
-                let documents = try applicationDocuments(source.ax, chrome: source.chrome)
+                let documents = try applicationDocuments(source.ax, chrome: source.chrome,
+                                                         additionalWindows: index == selected ? windows : [])
                 exposed = exposed || !documents.isEmpty
                 for document in documents where matches(documentURL(document), step) {
                     guard found == nil else { throw Stop.ambiguous(.tab) }
@@ -337,6 +341,23 @@ final class Session {
                 guard let current = observed.match, current.index == prior.index,
                       CFEqual(current.document, prior.document) else { throw Stop.failed("target_url_changed") }
             }
+        }
+        // Only a genuine discovery miss may select a hidden tab. A changed
+        // pinned view or duplicate has already failed above. Re-scan every
+        // admitted surface after selection, including the embedded client.
+        // Chrome can attach its WebArea asynchronously. Poll only the tree,
+        // never issue another selection or page action while waiting for it.
+        if observed.match == nil, let selected = try recoverTab() {
+            let deadline = ProcessInfo.processInfo.systemUptime + 2.5
+            repeat {
+                observed = try discover(selected: selected.index, windows: selected.windows())
+                if let match = observed.match {
+                    guard match.index == selected.index else { throw Stop.failed("tab_selection_failed") }
+                    return (match.index, match.document)
+                }
+                Thread.sleep(forTimeInterval: 0.1)
+            } while ProcessInfo.processInfo.systemUptime < deadline
+            throw Stop.failed("tab_selection_failed")
         }
         guard let match = observed.match else {
             if !observed.exposed { throw Stop.unavailable("accessibility_unavailable") }
@@ -551,7 +572,7 @@ final class Session {
         guard !verified.isEmpty else { throw Stop.failed("adapter_error") }
         return verified
     }
-    init(_ request: Request) throws {
+    init(_ request: Request, selectingTab: () -> Void) throws {
         lease = try NativeLease()
         try requireAccessibility()
         let identities = try Session.applicationIdentities(request.clientFamily)
@@ -577,9 +598,34 @@ final class Session {
             }
             verified.append((app, ax, requirement, chrome))
         }
+        var recovered: ChromeTab?
+        var previousTab: ChromeTab.Descriptor?
         let (selected, documentRoot) = try Session.selectDocument(verified.map { ($0.ax, $0.chrome) },
-            step: steps[0], needsPress: steps.contains { $0.activationId != nil || $0.submitId != nil })
+            step: steps[0], needsPress: steps.contains { $0.activationId != nil || $0.submitId != nil }) {
+            // Complete the search before changing any window. A second
+            // matching profile/process is as ambiguous as two tabs together.
+            var candidate: (Int, ChromeTab)?
+            for (index, source) in verified.enumerated() where source.chrome {
+                guard !source.application.isTerminated, Session.trust(source.application, source.requirement)
+                    else { throw Stop.failed("tab_selection_failed") }
+                if let tab = try ChromeTab.find(in: source.application.processIdentifier, step: steps[0]) {
+                    guard candidate == nil else { throw Stop.ambiguous(.tab) }
+                    candidate = (index, tab)
+                }
+            }
+            guard let (index, tab) = candidate, try !tab.isSelected() else { return nil }
+            let source = verified[index]
+            guard !source.application.isTerminated, Session.trust(source.application, source.requirement)
+                else { throw Stop.failed("tab_selection_failed") }
+            let observer = ChromeWindowObserver(source.application.processIdentifier, source.ax)
+            selectingTab()
+            previousTab = try tab.select(steps[0])
+            recovered = tab
+            return (index, { observer.windows() })
+        }
+        selectedTab = recovered
         let source = verified[selected]
+        if let selectedTab, try !selectedTab.isSelected() { throw Stop.failed("tab_selection_failed") }
         (application, appElement, rootDocument, requirement) = (source.application, source.ax, documentRoot, source.requirement)
         guard let window = elementAttribute(rootDocument, kAXWindowAttribute) else { throw Stop.failed("adapter_error") }
         self.window = window
@@ -589,7 +635,21 @@ final class Session {
               try Session.documents(container).count == 1 else { throw Stop.unavailable("accessibility_unavailable") }
         self.container = container
         (document, frameDocuments) = try Session.preparedDocument(rootDocument, steps[0])
-        (targets, button) = try Session.preparedControls(document, steps[0])
+        do {
+            (targets, button) = try Session.preparedControls(document, steps[0])
+        } catch Stop.ambiguous(.field) {
+            // A row-only probe can legitimately require a new centers plan.
+            // On another Space Chrome reports the window only at a change
+            // of tab. Undo our temporary selection on this read-only refusal
+            // so the next explicit plan can observe it again. Never roll back
+            // a page action, override a newer selection or retry a failed set.
+            if let recovered, let previousTab, steps.count == 1, steps[0].activationId == nil,
+               steps[0].fields.contains(where: { $0.controls != nil && $0.controls?.points == nil }),
+               !application.isTerminated, Session.trust(application, requirement) {
+                try? recovered.restore(previousTab, ifUnchanged: steps[0])
+            }
+            throw Stop.ambiguous(.field)
+        }
         try checkDocument(steps[0])
     }
     var applicationKind: String { application.bundleIdentifier == "com.google.Chrome" ? "chrome" : "client" }
@@ -597,6 +657,10 @@ final class Session {
         guard !application.isTerminated, Session.trust(application, requirement),
               belongs(container, to: window), belongs(rootDocument, to: container),
               matches(documentURL(rootDocument), step) else { throw Stop.failed("target_url_changed") }
+        // Chrome can retain an old AX tree briefly when the user switches
+        // away. Recheck the selected ID before consume and each write. Losing
+        // it terminates the operation, including a partially written row.
+        if let selectedTab, try !selectedTab.isSelected() { throw Stop.failed("target_url_changed") }
         try Session.checkBoundDocument(rootDocument, document, frameDocuments, step)
     }
     func fill(_ values: [String: String]) throws {
@@ -682,6 +746,152 @@ final class Session {
     }
 }
 
+// On a different macOS Space the application can report an empty AXWindows
+// list, even when Chrome successfully selected the requested tab. Changes
+// to the window title or address bar (tabs may share a title) supply the same
+// handle without raising it. Never read the title or value. This is only an
+// additional traversal root, subject to the normal full-document checks.
+final class ChromeWindowObserver {
+    private var observer: AXObserver?
+    private var roots: [AXUIElement] = []
+    private let pid: pid_t
+
+    init(_ pid: pid_t, _ application: AXUIElement) {
+        self.pid = pid
+        let callback: AXObserverCallback = { _, element, _, context in
+            guard let context else { return }
+            let owner = Unmanaged<ChromeWindowObserver>.fromOpaque(context).takeUnretainedValue()
+            let window = text(element, kAXRoleAttribute) == kAXWindowRole
+                ? element : elementAttribute(element, kAXWindowAttribute)
+            var source: pid_t = 0
+            guard let window, AXUIElementGetPid(window, &source) == .success, source == owner.pid,
+                  !owner.roots.contains(where: { CFEqual($0, window) }) else { return }
+            owner.roots.append(window)
+        }
+        guard AXObserverCreate(pid, callback, &observer) == .success, let observer else { return }
+        for notification in [kAXTitleChangedNotification, kAXValueChangedNotification] {
+            _ = AXObserverAddNotification(observer, application, notification as CFString,
+                                          Unmanaged.passUnretained(self).toOpaque())
+        }
+        CFRunLoopAddSource(CFRunLoopGetCurrent(), AXObserverGetRunLoopSource(observer), .defaultMode)
+    }
+    func windows() -> [AXUIElement] {
+        // Drain notifications on this helper's own thread only, and stop
+        // listening as soon as discovery returns or throws.
+        CFRunLoopRunInMode(.defaultMode, 0.05, false)
+        return roots
+    }
+    deinit {
+        if let observer {
+            CFRunLoopRemoveSource(CFRunLoopGetCurrent(), AXObserverGetRunLoopSource(observer), .defaultMode)
+        }
+    }
+}
+
+// Inactive tabs in Chrome have no AXWebArea. Their AXTabButton titles
+// are page-controlled and do not identify a document. Use Chrome's own
+// window/tab references only, inside the helper, before requesting a secret.
+// The only writable property here is the containing window's active tab.
+// The application, window order, keyboard focus and page remain untouched.
+struct ChromeTab {
+    typealias Descriptor = NSAppleEventDescriptor
+    let address: Descriptor
+    let window: Descriptor
+    let tab: Descriptor
+    let id: String
+
+    // Chrome's scripting dictionary uses these four-byte Apple Event codes.
+    // Send typed descriptors to the verified running PID. No shell, source
+    // interpolation, JavaScript, launch by bundle name or Automation prompt.
+    private static func code(_ key: String) -> OSType {
+        key.utf8.reduce(0) { ($0 << 8) | OSType($1) }
+    }
+    private static func object(_ kind: String, in parent: Descriptor, by form: String,
+                               key: Descriptor) throws -> Descriptor {
+        let spec = Descriptor.record()
+        spec.setDescriptor(Descriptor(typeCode: code(kind)), forKeyword: code("want"))
+        spec.setDescriptor(parent, forKeyword: code("from"))
+        spec.setDescriptor(Descriptor(enumCode: code(form)), forKeyword: code("form"))
+        spec.setDescriptor(key, forKeyword: code("seld"))
+        guard let result = spec.coerce(toDescriptorType: typeObjectSpecifier) else { throw Stop.failed("adapter_error") }
+        return result
+    }
+    private static func property(_ name: String, of objectRef: Descriptor) throws -> Descriptor {
+        try object("prop", in: objectRef, by: "prop", key: Descriptor(typeCode: code(name)))
+    }
+    private static func event(_ address: Descriptor, _ reference: Descriptor,
+                              select tab: Descriptor? = nil) throws -> Descriptor {
+        let request = Descriptor(eventClass: code("core"), eventID: code(tab == nil ? "getd" : "setd"),
+                                 targetDescriptor: address, returnID: -1, transactionID: 0)
+        request.setParam(reference, forKeyword: code("----"))
+        if let tab { request.setParam(tab, forKeyword: code("data")) }
+        // Errors can include tab titles, URLs and application-supplied text.
+        // Return only the closed refusal, including for a lost selection reply.
+        guard let reply = try? request.sendEvent(options: [.waitForReply, .neverInteract, .dontRecord], timeout: 2),
+              (reply.paramDescriptor(forKeyword: code("errn"))?.int32Value ?? 0) == 0 else {
+            throw Stop.failed("tab_selection_failed")
+        }
+        if tab != nil { return Descriptor.null() }
+        guard let value = reply.paramDescriptor(forKeyword: code("----")) else { throw Stop.failed("tab_selection_failed") }
+        return value
+    }
+
+    // Read just URLs, then obtain Chrome's stable object reference for a
+    // match. The positions are only a lookup hint between two reads. Even
+    // if a tab is moved, the setter below never selects a tab by position.
+    static func find(in pid: pid_t, step: Step) throws -> ChromeTab? {
+        let address = Descriptor(processIdentifier: pid)
+        guard AEDeterminePermissionToAutomateTarget(address.aeDesc, typeWildCard, typeWildCard, false) == noErr
+            else { return nil }
+        guard let all = Descriptor(descriptorType: typeAbsoluteOrdinal, data: Descriptor(enumCode: code("all ")).data)
+            else { throw Stop.failed("adapter_error") }
+        let windows = try object("cwin", in: .null(), by: "indx", key: all)
+        let tabs = try object("CrTb", in: windows, by: "indx", key: all)
+        let urls = try event(address, property("URL ", of: tabs))
+        var position: (Int, Int)?
+        for w in 0..<urls.numberOfItems {
+            guard let row = urls.atIndex(w + 1) else { throw Stop.failed("tab_selection_failed") }
+            for t in 0..<row.numberOfItems where matches(row.atIndex(t + 1)?.stringValue, step) {
+                guard position == nil else { throw Stop.ambiguous(.tab) }
+                position = (w + 1, t + 1)
+            }
+        }
+        guard let (w, t) = position else { return nil }
+        let objects = try event(address, tabs)
+        guard let ref = objects.atIndex(w)?.atIndex(t),
+              ref.forKeyword(code("form"))?.enumCodeValue == code("ID  "),
+              let id = ref.forKeyword(code("seld"))?.stringValue, !id.isEmpty,
+              let window = ref.forKeyword(code("from")),
+              window.forKeyword(code("form"))?.enumCodeValue == code("ID  "),
+              matches(try event(address, property("URL ", of: ref)).stringValue, step)
+        else { throw Stop.failed("tab_selection_failed") }
+        return ChromeTab(address: address, window: window, tab: ref, id: id)
+    }
+
+    func isSelected() throws -> Bool {
+        let active = try Self.property("acTa", of: window)
+        return try Self.event(address, Self.property("ID  ", of: active)).stringValue == id
+    }
+    func select(_ step: Step) throws -> Descriptor {
+        let active = try Self.property("acTa", of: window)
+        let previous = try Self.event(address, active)
+        guard previous.forKeyword(Self.code("form"))?.enumCodeValue == Self.code("ID  "),
+              previous.forKeyword(Self.code("seld"))?.stringValue != id else { throw Stop.failed("tab_selection_failed") }
+        // Recheck after the full signed process inventory. Use acTa rather
+        // than acTI so a concurrent reorder cannot redirect this operation.
+        guard matches(try Self.event(address, Self.property("URL ", of: tab)).stringValue, step)
+            else { throw Stop.failed("tab_selection_failed") }
+        _ = try Self.event(address, active, select: tab)
+        guard try isSelected() else { throw Stop.failed("tab_selection_failed") }
+        return previous
+    }
+    func restore(_ previous: Descriptor, ifUnchanged step: Step) throws {
+        guard matches(try Self.event(address, Self.property("URL ", of: tab)).stringValue, step),
+              try isSelected() else { return }
+        _ = try Self.event(address, Self.property("acTa", of: window), select: previous)
+    }
+}
+
 func requireAccessibility() throws {
     guard AXIsProcessTrusted() else { throw Stop.unavailable("access_required") }
 }
@@ -732,6 +942,7 @@ lifetime.resume()
 var session: Session?
 var requestCount = 0
 while let line = readLine(strippingNewline: true) {
+    var attempted = false
     do {
         guard line.utf8.count <= 8 * 1024 * 1024, requestCount < 2 else { throw Stop.failed("adapter_error") }
         requestCount += 1
@@ -743,7 +954,7 @@ while let line = readLine(strippingNewline: true) {
             reply("granted", accessOwner: accessibilityOwner())
             break
         } else if request.command == "prepare", session == nil {
-            session = try Session(request)
+            session = try Session(request) { attempted = true }
             reply("ready", application: session?.applicationKind)
         } else if request.command == "fill", let current = session, let values = request.values {
             try current.fill(values)
@@ -751,11 +962,11 @@ while let line = readLine(strippingNewline: true) {
             break
         } else { throw Stop.failed("adapter_error") }
     } catch Stop.unavailable(let reason) {
-        reply("unavailable", reason, accessOwner: reason == "access_required" ? accessibilityOwner() : nil)
+        reply("unavailable", reason, accessOwner: reason == "access_required" ? accessibilityOwner() : nil, tabSelectionAttempted: attempted)
         break
     }
-      catch Stop.bounded(let diagnostic) { reply("failed", "timeout", diagnostic); break }
-      catch Stop.ambiguous(let target) { reply("failed", "field_ambiguous", ambiguity: target); break }
-      catch Stop.failed(let reason) { reply("failed", reason); break }
+      catch Stop.bounded(let diagnostic) { reply("failed", "timeout", diagnostic, tabSelectionAttempted: attempted); break }
+      catch Stop.ambiguous(let target) { reply("failed", "field_ambiguous", ambiguity: target, tabSelectionAttempted: attempted); break }
+      catch Stop.failed(let reason) { reply("failed", reason, tabSelectionAttempted: attempted); break }
       catch { reply("failed", "adapter_error"); break }
 }

@@ -299,7 +299,9 @@ coldChrome.onEnhancedAccessibility = {
 }
 let coldSelection = try Session.selectDocument([(coldChrome, true)], step: chromeStep, needsPress: false)
 precondition(coldSelection.1 === chromeForm && chromeRequests == 1)
-let existingSelection = try Session.selectDocument([(coldChrome, true)], step: chromeStep, needsPress: false)
+let existingSelection = try Session.selectDocument([(coldChrome, true)], step: chromeStep, needsPress: false) {
+    preconditionFailure("A visible, verified document must not trigger tab selection")
+}
 precondition(existingSelection.1 === chromeForm && chromeRequests == 1)
 
 // Basic web AX also omits AXPress from a visible, enabled button. Complete
@@ -335,6 +337,42 @@ coldChrome.onEnhancedAccessibility = { coldWindow.append(chromeForm) }
 siblingChrome.onEnhancedAccessibility = { siblingChrome.append(duplicateChromeDocument) }
 expectAmbiguity(.tab) {
     _ = try Session.selectDocument([(coldChrome, true), (siblingChrome, true)], step: chromeStep, needsPress: true)
+}
+
+// On another Space AXWindows can stay empty. The observer may supply
+// the window later and more than once. Resolve the original document once
+// and never repeat the selection or traverse an unrelated web subtree.
+let remoteChrome = FixtureElement("AXApplication")
+remoteChrome.onEnhancedAccessibility = {}
+let remoteWindow = FixtureElement("AXWindow")
+let remotePage = FixtureElement("AXWebArea")
+remotePage.url = chromeUrl
+remotePage.forbidChildren = true
+remoteWindow.append(remotePage)
+var selections = 0, observations = 0
+let recovered = try Session.selectDocument([(remoteChrome, true)], step: chromeStep, needsPress: false) {
+    selections += 1
+    return (0, {
+        observations += 1
+        return observations == 1 ? [] : [remoteWindow, remoteWindow]
+    })
+}
+precondition(recovered.1 === remotePage && selections == 1 && observations == 2)
+let otherClient = FixtureElement("AXApplication")
+let otherDocument = FixtureElement("AXWebArea")
+otherDocument.url = chromeUrl
+expectAmbiguity(.tab) {
+    _ = try Session.selectDocument([(remoteChrome, true), (otherClient, false)], step: chromeStep, needsPress: false) {
+        otherClient.append(otherDocument)
+        return (0, { [remoteWindow] })
+    }
+}
+otherClient.nodes = []
+expect("tab_selection_failed") {
+    _ = try Session.selectDocument([(remoteChrome, true), (otherClient, false)], step: chromeStep, needsPress: false) {
+        otherClient.append(otherDocument)
+        return (0, { [] })
+    }
 }
 
 // An id-less login modal may expose the phone only as a placeholder. Use the
