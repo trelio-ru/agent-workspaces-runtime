@@ -1117,14 +1117,20 @@ export const confirmFolderChatBrowser = async (origin, { companySlug, folderPath
   }
 };
 
-// MCP can hand a resource to Codex without learning whether the host mounted
-// it. Keep the chat continuation in the ordinary result so a client that drops
-// App metadata can still complete the same setup on a user-selected folder.
+// The opener and the receipt can each establish that no card is available.
+// Send the detailed choices only on that branch. Repeating preparation would
+// open another card and strand a text-only client in a loop.
 const wizardPreparedText = [
   "Codex connection wizard prepared. Execute presentationCheck immediately if returned. If presented, leave setup in the card. After the user's update call check_codex_connection_presentation({}) for the folder and browser receipts. The selected path stays in the card.",
-  "If the card is unconfirmed, continue in this chat with the same company, OAuth and pairing. Use the selected permanent folder or ask the user to choose one.",
-  "Use prepare_codex_connection again for setup_codex_project in chat. Preserve existing bindings. If the local tool is unavailable, use the installed Fippo folder plan and browser confirmation.",
-  "Folder registration requires server read-back. If folderRegistered=true and connected=false, keep the folder and retry only browser confirmation on request.",
+  "If the check is unavailable and no card appeared, use setup_codex_project in this chat with the same prepared arguments and the user's folder and optional Chrome choices.",
+  "If folderRegistered=true and browserConfirmed=false, keep the folder and retry only browser confirmation on request.",
+].join(" ");
+
+const wizardChatFallback = [
+  "The card was not confirmed. Continue in this chat with the same company, OAuth and pairing. Call setup_codex_project with the original bridge.action.arguments plus folder and chrome. Ask once for missing choices.",
+  "Explain that setup adds the Codex project, writes managed AGENTS.md/CLAUDE.md, registers the folder with Fippo and opens browser confirmation.",
+  "Offer default (Fippo/<company slug> in home on Mac, Documents on Windows), pick (system dialog), current (only for a project linked to this chat), or saved (resume this company's last choice). An absolute path must already be bound. Respect cancellation.",
+  "Offer the official ChatGPT Chrome extension separately. Set chrome=true only with consent. Check folderRegistered, projectVerified, browserConfirmed and live @Chrome separately.",
 ].join(" ");
 
 const settleWizardPresentation = (presentation, state) => {
@@ -1158,7 +1164,7 @@ export const checkCodexConnectionPresentation = async (origin, checkId, {
     signal?.throwIfAborted();
     settleWizardPresentation(presentation, "unconfirmed");
   }
-  if (presentation.state !== "presented") return { presentation: presentation.state };
+  if (presentation.state !== "presented") return { presentation: presentation.state, nextAction: wizardChatFallback };
   // Project only facts the App already established. "ready" follows folder
   // read-back and the local binding check. Browser confirmation is independent.
   const folderRegistered = cap.state.stage === "ready";
@@ -1167,6 +1173,7 @@ export const checkCodexConnectionPresentation = async (origin, checkId, {
     folderSelected: cap.state.selection != null,
     folderRegistered,
     browserConfirmed: folderRegistered && cap.state.browserConfirmed === true,
+    ...cap.deviceRecovery,
     ...verifiedFolderReview(cap),
   };
 };
@@ -1227,7 +1234,7 @@ const prepareCodexSetup = async (origin, raw, dependencies) => {
   // route cannot be correlated safely, so do not issue an actionable token.
   if (!dependencies.chatFolder && dependencies.trackPresentation && !threadId) {
     return {
-      content: [{ type: "text", text: wizardPreparedText }],
+      content: [{ type: "text", text: wizardChatFallback }],
       structuredContent: { stage: "folder", verified: false, presentation: "unconfirmed" },
     };
   }
@@ -1247,7 +1254,7 @@ const prepareCodexSetup = async (origin, raw, dependencies) => {
     ...(supportsCodexChromeRecovery(dependencies.platform) ? { chromeRecoveryAvailable: true } : {}) };
   if (threadId) state.selection = project ? "current" : null;
   const cap = { origin, parameters: raw.parameters, company: context.company, memberId: context.memberId, stateFile, state, threadId,
-    project: project ? { ...project, threadId } : null, busyKey: key };
+    project: project ? { ...project, threadId } : null, busyKey: key, wizardBridgeRecovery: dependencies.wizardBridgeRecovery };
   if (dependencies.chatFolder) {
     // Never substitute a suggestion for a missing saved choice or an
     // unverified project. A picker cancellation likewise has no default.
@@ -1434,6 +1441,7 @@ const runCodexSetupStep = async (origin, cap, input, dependencies) => {
     // Expiry, membership, bridge grant and client availability are independent
     // of the hidden App capability and are checked again before every action.
     const { context, bridge, token } = await liveWizardContext(origin, cap.parameters, dependencies, dependencies.signal);
+    delete cap.deviceRecovery;
     const liveKey = wizardBindingKey(origin, token, context);
     if (context.company.id !== cap.company.id || context.memberId !== cap.memberId || liveKey !== cap.busyKey) {
       throw wizardError("CODEX_CONNECTION_SCOPE_CHANGED");
@@ -1637,6 +1645,10 @@ const runCodexSetupStep = async (origin, cap, input, dependencies) => {
     // Only a fresh account and folder check can preserve readiness after a
     // browser-only failure. Every other refusal hides the old ready state.
     if (!preserveVerifiedFolder) cap.state.stage = "folder";
+    // Approval can expire while the user is picking a folder. Keep only the
+    // public login route on this live card so the next same-chat receipt can
+    // recover it. No exception, token or local path enters a saved draft.
+    cap.deviceRecovery = cap.wizardBridgeRecovery?.(error);
     // Only the Git classifier can expose its reviewed, path-free description.
     // Other errors still use closed codes so private I/O stays in the host.
     const gitBlocker = projectFolderGitHistoryBlocker(error);
@@ -1646,7 +1658,7 @@ const runCodexSetupStep = async (origin, cap, input, dependencies) => {
         ? `Codex подключён, но привязка браузера не завершена (${code}).`
         : `Codex connection not verified (${code}).`) }],
       structuredContent: { stage: cap.state.stage, verified: cap.state.stage === "ready", code,
-        ...verifiedFolderReview(cap),
+        ...cap.deviceRecovery, ...verifiedFolderReview(cap),
         ...(gitBlocker ? { details: gitBlocker.details } : {}),
         ...(["missing", "invalid", "expired", "replayed"].includes(error?.reason ?? error?.payload?.reason)
           ? { reason: error?.reason ?? error?.payload?.reason } : {}) },
@@ -1720,6 +1732,7 @@ export async function setupCodexProject(origin, input, dependencies = {}) {
   }
   const confirmation = await step("confirm_browser");
   signal?.throwIfAborted();
+  if (cap.deviceRecovery) return { ...cap.deviceRecovery, folderRegistered: false, browserConfirmed: false };
   const { verified, code } = confirmation.structuredContent;
   const browserConfirmed = verified && cap.state.browserConfirmed === true;
   // Read after the browser round trip as the window may have changed while

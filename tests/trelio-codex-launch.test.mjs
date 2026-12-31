@@ -10,19 +10,27 @@ import { createHash, randomUUID } from "node:crypto";
 import { BrowserOpenError, TrelioApiError, findTrelioWorkingFolderRoot, readWorkingFolderInstructionFile } from "../host-runtime/scripts/trelio-workspace.mjs";
 import { prepareTrelioFolderDiagnostic } from "../host-runtime/scripts/trelio-folder-onboarding.mjs";
 import { unlockTestInstructions } from "./folder-instructions-fixture.mjs";
-import { handleLocalMcpMessage, handleToolCall } from "../host-runtime/scripts/trelio-remote-mcp.mjs";
+import { createKimiLocalMcpHandler, createMultiToolConnection, handleLocalMcpMessage, handleToolCall, withFippoMcpNames } from "../host-runtime/scripts/trelio-remote-mcp.mjs";
 
 const managed = line => `<!-- trelio-agent-workspaces:start -->\n## Trelio\n${line}\n<!-- trelio-agent-workspaces:end -->\n`;
 const canonical = managed("Папка привязана к компании «Company A» (`company-a`). Это контекст работы, а не привязка Git-репозитория.");
 const localBridge = { findTrelioWorkingFolderRoot, readWorkingFolderInstructionFile };
 const execFileAsync = promisify(execFile);
 
+// Production client names can differ from the provider used by the
+// challenge endpoint. Cover the same desktop set on success and rejection.
+const desktopProviders = {
+  codex: "codex", "claude-code": "claude", cursor: "cursor-grok", antigravity: "antigravity",
+  "deepseek-harness": "deepseek", "kimi-work": "kimi-work", multitool: "multitool",
+  "mimo-desktop": "mimo-desktop", "minimax-code": "minimax-code", "opencode-desktop": "opencode-desktop",
+};
+
 test("desktop onboarding opens browser confirmation on the working site and finishes through the paired API", async t => {
   const cases = [
+    ...Object.keys(desktopProviders).map(clientKind =>
+      ({ clientKind, apiOrigin: "https://fippo.to", browserOrigin: "https://fippo.to" })),
     { clientKind: "minimax-code", apiOrigin: "https://trelio.ru", browserOrigin: "https://fippo.to" },
     { clientKind: "mimo-desktop", apiOrigin: "https://fippo.ru", browserOrigin: "https://fippo.to" },
-    { clientKind: "opencode-desktop", apiOrigin: "https://fippo.to", browserOrigin: "https://fippo.to" },
-    { clientKind: "minimax-code", apiOrigin: "https://fippo.to", browserOrigin: "https://fippo.to" },
     { clientKind: "minimax-code", apiOrigin: "https://trelio.example", browserOrigin: "https://trelio.example" },
   ];
   for (const { clientKind, apiOrigin, browserOrigin } of cases) {
@@ -42,7 +50,7 @@ test("desktop onboarding opens browser confirmation on the working site and fini
           assert.equal(token, "twb_fixture");
           const input = JSON.parse(request.body);
           if (endpoint === `${connections}/companies/company-a/desktop-connections/challenges`) {
-            assert.equal(input.provider, clientKind);
+            assert.equal(input.provider, desktopProviders[clientKind]);
             ({ port, codeChallenge: challenge } = input);
             return { json: async () => ({ id }) };
           }
@@ -74,6 +82,48 @@ test("desktop onboarding opens browser confirmation on the working site and fini
     });
   }
 });
+test("desktop setup routes an expired bridge to login in the active client namespace", async t => {
+  const companySlug = "company-a";
+  for (const clientKind of Object.keys(desktopProviders)) {
+    await t.test(clientKind, async () => {
+      let attempts = 0;
+      const local = (message, options) => handleLocalMcpMessage(message, { ...options,
+        callTool: (origin, name, args, execution) => handleToolCall(origin, name, args, {
+          ...execution, confirmDesktopBrowserOperation: (service, scope, input) => confirmDesktopBrowser(service, scope, {
+            ...input, bridge: {
+              loadToken: async () => "twb_fixture",
+              request: async () => {
+                attempts++;
+                throw new TrelioApiError(401, "private message", null, "BRIDGE_SESSION_INVALID");
+              },
+              openBrowser: () => assert.fail("Rejected device cannot start browser confirmation"),
+            },
+          }),
+        }),
+      });
+      const multi = clientKind === "multitool";
+      const kimi = clientKind === "kimi-work";
+      const connection = multi && createMultiToolConnection({ native: {}, local });
+      const handler = multi ? async ({ params }) => ({ result: await connection.call(params.name, params.arguments) })
+        : ["kimi-work", "mimo-desktop", "minimax-code", "opencode-desktop"].includes(clientKind)
+          ? createKimiLocalMcpHandler({ nativeClient: clientKind, localMessage: local }) : local;
+      const { result } = await withFippoMcpNames(handler)({ jsonrpc: "2.0", id: 1, method: "tools/call", params: {
+        name: kimi ? "diag" : "diagnose_fippo_installation",
+        arguments: { clientKind, intent: "onboarding", folderOnboarding: { companySlug, confirmBrowser: true } },
+      } }, { origin: "https://example.invalid" });
+      assert.equal(attempts, 1);
+      assert.equal(result.isError, true);
+      const recovery = JSON.parse(result.content[0].text);
+      assert.equal(recovery.code, "BRIDGE_SESSION_INVALID");
+      assert.deepEqual(recovery.details, { stage: "create_challenge", statusCode: 401 });
+      assert.deepEqual(recovery.nextCall, { server: multi ? "fippo" : "fippo-remote-skills",
+        tool: kimi ? "ws" : "continue_fippo_workspace_action",
+        arguments: { schemaVersion: 1, operation: "login", parameters: {} } });
+      assert.doesNotMatch(JSON.stringify(result), /private message|twb_fixture/u);
+    });
+  }
+});
+
 const state = { runtimeSessionId: "11111111-1111-4111-8111-111111111111",
   observation: { clientFamily: "codex" }, expiresAt: new Date(Date.now() + 60_000).toISOString() };
 
@@ -605,15 +655,70 @@ test("wizard creates a chosen folder, preserves existing text, registers and rea
   assert.ok(!JSON.stringify(denied).includes("native private message"));
 });
 
+test("Codex wizard and chat recover only rejected device credentials before touching a folder", async t => {
+  const fixture = await wizardFixture(t, true, { openWizard: false });
+  const prepared = { companySlug: fixture.company.slug, memberId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" };
+  let status = 401, code = "BRIDGE_SESSION_INVALID";
+  fixture.bridge.resolveBridgeDataPlaneRouting = async () => { throw new TrelioApiError(status, "private", null, code); };
+  const setup = name => handleToolCall(fixture.origin, name, name === "setup_codex_project"
+    ? { ...prepared, folder: "default" } : prepared, {
+    codexFolderSetupClient: true,
+    openWizard: (origin, input, options) => openCodexConnectionWizard(origin, input, { ...options, bridge: fixture.bridge }),
+    setupProject: (origin, input, options) => setupCodexProject(origin, input, { ...options, bridge: fixture.bridge, home: fixture.root }),
+  });
+  for (const name of ["open_codex_connection_wizard", "setup_codex_project"]) {
+    const result = await setup(name);
+    assert.equal(result.isError, true);
+    const recovery = JSON.parse(result.content[0].text);
+    assert.equal(recovery.nextCall.arguments.operation, "login");
+    assert.match(recovery.message, /prepare_codex_connection again/u);
+    assert.doesNotMatch(JSON.stringify(result), /private|twb_|capabilityToken/u);
+  }
+  for ([status, code] of [[403, "BRIDGE_SESSION_INVALID"], [401, "OAUTH_REQUIRED"], [503, "BRIDGE_SESSION_INVALID"]]) {
+    await assert.rejects(setup("open_codex_connection_wizard"), error => error.code === code && !error.details.nextCall);
+  }
+  assert.equal(fixture.files.size, 0);
+  assert.equal(fixture.puts, 0);
+  assert.deepEqual(await fs.readdir(fixture.root), []);
+});
+
+test("a device rejection while the wizard is visible reaches the exact chat receipt", async t => {
+  const fixture = await wizardFixture(t, true, { openWizard: false });
+  const codexThreadId = randomUUID();
+  const opened = await handleToolCall(fixture.origin, "open_codex_connection_wizard",
+    { companySlug: fixture.company.slug, memberId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" }, {
+      codexThreadId, codexFolderSetupClient: true,
+      openWizard: (origin, input, options) => openCodexConnectionWizard(origin, input,
+        { ...options, bridge: fixture.bridge, readProjectFolder: async () => null }),
+    });
+  const { capabilityToken } = opened._meta["trelio/codexConnection"];
+  const act = action => handleCodexConnectionAction(fixture.origin, { capabilityToken, action }, { bridge: fixture.bridge });
+  const check = () => checkCodexConnectionPresentation(fixture.origin, undefined, { codexThreadId });
+  await act("presented");
+  const route = fixture.bridge.resolveBridgeDataPlaneRouting;
+  fixture.bridge.resolveBridgeDataPlaneRouting = async () => {
+    throw new TrelioApiError(401, "private failure", null, "BRIDGE_SESSION_INVALID");
+  };
+  assert.equal((await act("connect")).isError, true);
+  const receipt = await check();
+  assert.equal(receipt.presentation, "presented");
+  assert.equal(receipt.folderRegistered, false);
+  assert.equal(receipt.nextCall.arguments.operation, "login");
+  assert.doesNotMatch(JSON.stringify(receipt), /private failure|twb_|capabilityToken/u);
+  assert.equal(fixture.puts, 0);
+  fixture.bridge.resolveBridgeDataPlaneRouting = route;
+  await act("state");
+  assert.equal((await check()).nextCall, undefined, "Fresh evidence supersedes the refusal");
+});
+
 test("wizard preparation gives a text-only client the same-chat recovery without any folder write", async t => {
   const fixture = await wizardFixture(t, true);
   const opened = await fixture.open();
   const text = opened.content[0].text;
   assert.match(text, /wizard prepared.*Execute presentationCheck immediately if returned/u);
   assert.match(text, /If presented, leave setup in the card.*check_codex_connection_presentation\(\{\}\)/u);
-  assert.match(text, /continue in this chat with the same company, OAuth and pairing/u);
-  assert.match(text, /selected permanent folder or ask the user to choose one/u);
-  assert.match(text, /prepare_codex_connection.*setup_codex_project.*Preserve existing bindings/u);
+  assert.match(text, /If the check is unavailable and no card appeared, use setup_codex_project/u);
+  assert.doesNotMatch(text, /prepare_codex_connection again|Ask once/u);
   assert.doesNotMatch(text, /trelio/iu);
   assert.deepEqual(opened.structuredContent, { stage: "folder", verified: false });
   assert.equal(opened._meta.ui.resourceUri, codexConnectionAppResource().uri);
@@ -656,7 +761,7 @@ test("the presentation check accepts only the App receipt from this wizard and n
 });
 
 test("a missing or late App receipt switches to chat without an actionable duplicate card", async t => {
-  const fixture = await wizardFixture(t, true);
+  const { f: fixture, opts, projects, connect } = await chatFixture(t);
   const detached = await fixture.open({ trackPresentation: true });
   assert.equal(detached.structuredContent.presentation, "unconfirmed");
   assert.equal(detached._meta, undefined);
@@ -665,12 +770,22 @@ test("a missing or late App receipt switches to chat without an actionable dupli
   const { checkId } = opened.structuredContent.presentationCheck.arguments;
   const { capabilityToken } = opened._meta["trelio/codexConnection"];
   const appAction = (action) => handleCodexConnectionAction(fixture.origin, { capabilityToken, action }, { bridge: fixture.bridge });
-  assert.deepEqual(await checkCodexConnectionPresentation(fixture.origin, checkId, { codexThreadId: threadId, waitMs: 0 }),
-    { presentation: "unconfirmed" });
+  const fallback = await checkCodexConnectionPresentation(fixture.origin, checkId, { codexThreadId: threadId, waitMs: 0 });
+  assert.equal(fallback.presentation, "unconfirmed");
+  assert.equal(fallback.nextAction, detached.content[0].text);
+  assert.match(fallback.nextAction, /setup_codex_project.*original bridge.action.arguments.*system dialog.*only with consent.*live @Chrome/u);
+  assert.doesNotMatch(fallback.nextAction, /prepare_codex_connection|capabilityToken|twb_/u);
   assert.deepEqual((await appAction("presented")).structuredContent, { presentation: "unconfirmed" });
   await assert.rejects(appAction("connect"), /CODEX_CONNECTION_CONTINUE_IN_CHAT/u);
   assert.equal(fixture.puts, 0);
   assert.equal(fixture.files.size, 0);
+  // A late App cannot compete with the same company's chat continuation.
+  opts.chooseFolder = async () => fixture.root;
+  projects.push({ projectId: "one", folderPaths: [fixture.root] });
+  assert.deepEqual(await connect("pick"), { stage: "ready", projectVerified: true,
+    folderRegistered: true, browserConfirmed: true, chromeStatus: "skipped" });
+  await assert.rejects(appAction("connect"), /CODEX_CONNECTION_CONTINUE_IN_CHAT/u);
+  assert.equal(fixture.puts, 1);
 });
 
 test("manual Codex setup verifies the exact managed folder before opening browser confirmation", async t => {
@@ -1254,6 +1369,14 @@ test("chat without thread metadata handles picker cancellation without default, 
   opts.chooseFolder = async () => null;
   assert.equal((await connect("pick", { chrome: true })).stage, "cancelled");
   await assert.rejects(connect("current"), /BINDING_UNCONFIRMED/u);
+  await assert.rejects(handleToolCall(f.origin, "setup_codex_project", {
+    companySlug: f.company.slug, memberId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", folder: "current",
+  }, {
+    codexFolderSetupClient: true, codexThreadId: randomUUID(),
+    setupProject: (origin, input, options) => setupCodexProject(origin, input, {
+      ...opts, ...options, readProjectFolder: async () => null,
+    }),
+  }), { code: "CODEX_CONNECTION_BINDING_UNCONFIRMED", message: /folder=pick.*folder=default/u });
   await assert.rejects(connect("saved"), /SELECTION_REQUIRED/u);
   await assert.rejects(connect("default", { chrome: "true" }), /INVALID_INPUT/u);
   await assert.rejects(connect("default", { codexThreadId: randomUUID() }), /INVALID_INPUT/u);

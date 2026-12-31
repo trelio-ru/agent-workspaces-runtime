@@ -831,6 +831,9 @@ publication tooling также остаются вне этого публичн
   OAuth; прежний credential сохраняется до approval и защищённой записи замены.
   403, transport/5xx, version gate и противоречивый успешный probe не разрешают
   замену. Исходная рабочая mutation не повторяется этим recovery.
+  При таком 401 во время локального чтения правил или подключения возвращай
+  `nextCall` штатного login в профиле клиента. В открытом мастере Codex
+  сохраняй маршрут в квитанции того же чата до новой проверки.
 - После неоднозначной mutation сначала установи live state; blind retry запрещён.
 - Обычный local MCP и JSON bridge сохраняют непродлеваемые 60 секунд.
   Выбранные бинарные операции принадлежат конкретному чату/MCP-соединению и
@@ -976,7 +979,9 @@ publication tooling также остаются вне этого публичн
 - Запуск новых чатов Codex в общем `trelio-codex-conversation.mjs` – [личная привязка папки](docs/agent-workspace-runtime.md#codex-new-chat); company задачи не определяет launch root. Без existing managed binding hook молчит: чтение задачи не запускает onboarding и не просит выбрать или привязать папку.
 - [Формат черновика запуска DeepSeek Harness](docs/agent-workspace-runtime.md#native-deepseek-harness-connection) согласован с запуском из карточки задачи в Codex и Claude Code.
 - Явная [настройка Codex](docs/agent-workspace-runtime.md#codex-connection-wizard)
-  идёт из чата через `prepare_codex_connection` и `setup_codex_project`.
+  открывает мастер через `prepare_codex_connection`. При недоступном мастере
+  или `unconfirmed` продолжай в чате через `setup_codex_project` с теми же
+  аргументами компании. Ручной сценарий принимает привязанную папку.
   Для текущего проекта нужен точный native read. Отмена выбора завершает попытку.
   Системное открытие на Mac и `project/create` на Windows требуют сверки корня
   в каталоге перед записью. Сохраняй чужую привязку и нативное доверие.

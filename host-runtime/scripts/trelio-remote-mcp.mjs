@@ -99,6 +99,7 @@ import {
   browserOpenDiagnostics,
   MacosKeychainHelperError,
   TrelioApiError,
+  isRejectedBridgeSessionError,
   consumeMultiToolSkillCallReceipt,
   synchronizeObservedRunTitle,
   diagnoseLocalPrerequisites,
@@ -639,6 +640,24 @@ const browserConfirmationAccessMessages = new Map([
   ["Подтверждение компьютера недействительно.", "Подтверждение браузера недействительно или истекло."],
   ["Привязка браузера больше не действует.", "Fippo обнаружил, что сохранённая привязка браузера больше не действует."],
 ]);
+
+// An installed device can outlive the OAuth grant used for its pairing.
+// Only the local API's typed credential rejection routes to login. That
+// command independently probes the stored credential, obtains normal MCP
+// approval if needed and verifies storage. Keep the failed step visible:
+// neither a browser POST nor a folder write is replayed here.
+const setupBridgeRecovery = (error, stage, resume) => {
+  if (!isRejectedBridgeSessionError(error)) return null;
+  return {
+    code: error.code, details: { stage, statusCode: error.statusCode },
+    nextCall: { server: "trelio-remote-skills", tool: TRELIO_WORKSPACE_ACTION_TOOL.name,
+      arguments: { schemaVersion: 1, operation: "login", parameters: {} } },
+    message: "Run nextCall now to restore this device. If pairing is required, call approve_agent_workspace_bridge_pairing with the returned pairingId and deviceName, then repeat login once. "
+      + resume,
+  };
+};
+const wizardBridgeRecovery = error => setupBridgeRecovery(error, readDesktopBrowserFailureStage(error) ?? "prepare_folder",
+  "After success call prepare_codex_connection again for this company. Use the new arguments.");
 
 const browserConfirmationFailure = (error, fallbackStage, clientKind) => {
   const stage = readDesktopBrowserFailureStage(error) ?? fallbackStage;
@@ -5308,18 +5327,18 @@ const BUG_REPORT_GUIDANCE = "Only for a verified Fippo defect offer a public bug
 const LOCAL_TOOLS = [
   taskWatchTool,
   { name: CODEX_PROJECT_SETUP,
-    description: "Use prepare_codex_connection arguments plus chosen folder (default, pick, current, saved or bound path). chrome=true only on opt-in.",
+    description: "Chat fallback or manual setup. Add folder (default, pick, current, saved or bound path) to prepared args. Chrome by opt-in.",
     inputSchema: { type: "object", additionalProperties: false, required: ["companySlug", "folder"],
       properties: { companySlug: { type: "string" }, memberId: { type: "string", format: "uuid" },
         runtimeSessionId: { type: "string", format: "uuid" }, folder: { type: "string" }, chrome: { type: "boolean" } } },
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true } },
-  { name: "open_codex_connection_wizard", description: "Legacy card only. Use prepared arguments and follow presentationCheck.",
+  { name: "open_codex_connection_wizard", description: "Open first with prepared arguments. Follow presentationCheck.",
     inputSchema: { type: "object", additionalProperties: false, required: ["companySlug"],
       properties: { companySlug: { type: "string", minLength: 1, maxLength: 120 },
         memberId: { type: "string", format: "uuid" }, runtimeSessionId: { type: "string", format: "uuid" } } },
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     _meta: { ui: { resourceUri: CODEX_CONNECTION_RESOURCE }, "openai/outputTemplate": CODEX_CONNECTION_RESOURCE } },
-  { name: CODEX_CONNECTION_PRESENTATION, description: "Check legacy card here. Omit checkId after choice. If unconfirmed, continue in chat.",
+  { name: CODEX_CONNECTION_PRESENTATION, description: "Check card here. Omit checkId after choice. Only if unconfirmed use setup_codex_project.",
     inputSchema: { type: "object", additionalProperties: false,
       properties: { checkId: { type: "string", format: "uuid" } } },
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false } },
@@ -7143,6 +7162,7 @@ const handleToolCallWithoutSkillHints = async (
     standaloneBrowserOwner = null,
     codexThreadId = null,
     codexFolderSetupClient = false,
+    openWizard = openCodexConnectionWizard,
     setupProject = setupCodexProject,
     confirmDesktopBrowserOperation = confirmDesktopBrowser,
     confirmCodexFolderBrowser = confirmManualCodexBrowser,
@@ -7307,7 +7327,7 @@ const handleToolCallWithoutSkillHints = async (
       }, parameters.searchOperationId, parameters.responsePage);
     }
     if (rawArguments.route === "action" || nativeInstructionRead) {
-      return runLocalNativeActionRoute({
+      const action = runLocalNativeActionRoute({
         companySlug: parameters.companySlug,
         nativeTool: parameters.nativeTool,
         arguments: nativeArguments,
@@ -7320,6 +7340,16 @@ const handleToolCallWithoutSkillHints = async (
           ? { localFilePath: parameters.localFilePath }
           : {}),
       }, parameters.responsePage);
+      // Encrypted setup can reach the device while reading instructions,
+      // before the desktop wizard or browser step. Preserve all native results
+      // and unrelated failures. This route never retries a business action.
+      if (parameters.nativeTool !== "get_agent_instructions") return action;
+      return action.catch(error => {
+        const recovery = setupBridgeRecovery(error, "read_instructions",
+          "After success repeat get_agent_instructions for the same company.");
+        if (!recovery) throw error;
+        return { isError: true, ...buildTextResult(recovery) };
+      });
     }
     if (rawArguments.route === "proposal_context") {
       const proposalKindByNativeTool = new Map([
@@ -7474,15 +7504,17 @@ const handleToolCallWithoutSkillHints = async (
     }
     try {
       if (name === CODEX_PROJECT_SETUP) {
-        const receipt = await setupProject(origin, rawArguments, { signal, codexThreadId });
+        const receipt = await setupProject(origin, rawArguments, { signal, codexThreadId, wizardBridgeRecovery });
         // No App metadata on this route. Even text-only hosts see each fact
         // separately, including an unfinished optional browser confirmation.
         const result = receipt.folderRegistered ? { ...receipt, skillReview: SKILL_ONBOARDING } : receipt;
         return { ...buildTextResult(result), ...(receipt.code && { isError: true }) };
       }
-      return await openCodexConnectionWizard(origin, { schemaVersion: 1, operation: "codex_connection_open", parameters: rawArguments },
-        { signal, codexThreadId, trackPresentation: codexFolderSetupClient });
+      return await openWizard(origin, { schemaVersion: 1, operation: "codex_connection_open", parameters: rawArguments },
+        { signal, codexThreadId, trackPresentation: codexFolderSetupClient, wizardBridgeRecovery });
     } catch (error) {
+      const recovery = wizardBridgeRecovery(error);
+      if (recovery) return { isError: true, ...buildTextResult(recovery) };
       // The ordinary pairing error already carries the exact approval request.
       // Preserve its public instructions without serializing the local verifier.
       if (error?.code === "TRELIO_BRIDGE_PAIRING_REQUIRED" && error.pairing) throw error;
@@ -7492,6 +7524,14 @@ const handleToolCallWithoutSkillHints = async (
           { nextCall: { tool: CODEX_PREPARE_CONNECTION_TOOL.name, arguments: { companySlug: rawArguments.companySlug } } });
       }
       const code = /^[A-Z][A-Z0-9_]{2,100}$/u.test(error?.code ?? "") ? error.code : "CODEX_CONNECTION_FAILED";
+      // A project can be listed in the sidebar while this chat has no
+      // projectId. The native picker is still usable without that link.
+      if (name === CODEX_PROJECT_SETUP && rawArguments?.folder === "current"
+        && code === "CODEX_CONNECTION_BINDING_UNCONFIRMED") {
+        throw new RemoteMcpHostError(code,
+          "Codex не подтвердил проект этого чата. Предложите выбрать папку в системном окне (folder=pick) "
+          + "или создать папку Fippo (folder=default). Используйте выбор пользователя в setup_codex_project.");
+      }
       const reason = error?.reason ?? error?.payload?.reason;
       throw new RemoteMcpHostError(code, name === CODEX_PROJECT_SETUP
         ? "Настройка Fippo не завершена. Сохраните код ошибки и продолжите в этом чате."
@@ -7588,7 +7628,11 @@ const handleToolCallWithoutSkillHints = async (
             + "Если диагностика вернёт TRELIO_FOLDER_ONBOARDING_BINDING_REQUIRED, "
             + "завершите настройку папки через intent=folder_onboarding и повторите исходный вызов.");
         }
-        throw browserConfirmationFailure(error, preparesFolder ? "prepare_folder" : "prepare_browser", clientKind);
+        const stage = preparesFolder ? "prepare_folder" : "prepare_browser";
+        const recovery = setupBridgeRecovery(error, readDesktopBrowserFailureStage(error) ?? stage,
+          "After success resume setup for the same company and folder. Check any previous confirmation before retrying.");
+        if (recovery) return { isError: true, ...buildTextResult(recovery) };
+        throw browserConfirmationFailure(error, stage, clientKind);
       }
     }
     const folderOnboardingIntent = rawArguments?.intent === "folder_onboarding";
@@ -11206,7 +11250,7 @@ const CODEX_PAIRING_APPROVAL_TOOL = {
 const CODEX_PREPARE_CONNECTION_TOOL = {
   name: "prepare_codex_connection",
   title: "Prepare Fippo setup in Codex",
-  description: "After OAuth, prepare the selected company. Follow the returned local folder and Chrome choices.",
+  description: "After OAuth, run bridge.action unchanged to open the folder wizard. Follow presentationCheck.",
   inputSchema: { type: "object", properties: {
     companySlug: { type: "string", minLength: 1, maxLength: 120 },
   }, required: ["companySlug"], additionalProperties: false },
@@ -11393,7 +11437,7 @@ const CODEX_RUNTIME_POLICY_INSTRUCTIONS = "Fippo checks the model and reasoning 
 // installed. Effective rules, tool-specific approvals and the bridge remain
 // authoritative. Inline only the missing workflow, never another tool schema.
 const WORKSPACE_CONTEXT_REVIEW = "Before final after substantive Fippo work, including external research without a Run, use exact effective or pinned rules. Compare new facts, decisions and deliverables with accepted context under its own ACL. Respect manual/capture/maintain. If there is authorized new context, choose the exact readable destination and finish its Run through verified acceptance; inspect the accepted result before claiming it saved. Report a real blocker if the destination or authorization cannot be established. No empty Runs or audit files. Pure setup and maintainer work do not require a business Run.";
-const CODEX_SETUP_GUIDANCE = "For Codex setup call prepare_codex_connection then setup_codex_project in chat. Follow its choices and check @Chrome separately. Existing cards: check_codex_connection_presentation({}) after user input. Only for manual folder plans use diagnose_trelio_installation with intent=folder_onboarding. Never create a test task or Run. For project access use plan_project_access_change and its exact apply guard. For a private skill load get_company_private_agent_skill_authoring_contract first and keep draft review and exact release confirmation separate.";
+const CODEX_SETUP_GUIDANCE = "For Codex setup run prepare_codex_connection, its wizard action and presentationCheck. If presented, use check_codex_connection_presentation({}) after user input. Only if unconfirmed or unavailable use setup_codex_project in chat. Check @Chrome separately. Manual folder plans use diagnose_trelio_installation with intent=folder_onboarding. Never create a test task or Run. For project access use plan_project_access_change and its exact apply guard. For a private skill load get_company_private_agent_skill_authoring_contract first and keep draft review and exact release confirmation separate.";
 
 // The beginning must stand on its own in the short namespace hint. Keep
 // the shared skill rule exactly once across backend generations. A host
@@ -11986,24 +12030,6 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
         // codes without interpreting the tool's visible content.
         diagnosticCode = nativeMcpDiagnosticCode(result, name);
         if (!isCodex) return result;
-        // Only this native client owns the additional chat tool. Keep the
-        // server-selected identity, scope and grant intact. Do not reinterpret
-        // a refusal, an unknown version or an unrelated business response.
-        if (name === CODEX_PREPARE_CONNECTION_TOOL.name && !result?.isError) {
-          const payload = result?.structuredContent;
-          const action = payload?.bridge?.action;
-          if (action?.schemaVersion === 1 && action.server === "trelio-remote-skills"
-            && action.tool === "open_codex_connection_wizard") {
-            return { ...result, structuredContent: { ...payload, bridge: { ...payload.bridge,
-              action: { ...action, tool: CODEX_PROJECT_SETUP },
-            } }, content: [{ type: "text", text: [
-              "Call setup_codex_project with bridge.action.arguments plus folder and chrome. Ask once in chat for missing choices. Mention that setup adds a Codex project, writes managed AGENTS.md/CLAUDE.md, registers the folder with Fippo and opens browser confirmation.",
-              "Offer default (create Fippo/<company slug> in home on Mac, Documents on Windows), pick (system dialog), current (selected project), or saved (resume this company's last choice). Use an absolute path only for a manually bound folder.",
-              "Offer the official ChatGPT Chrome extension separately. Set chrome=true only with consent, skip if @Chrome already works. Respect native trust and cancellation. If the picker is unavailable, use an explicit manual folder plan or ask for another option.",
-              "Report folderRegistered, projectVerified, browserConfirmed separately. Verify live @Chrome in the intended profile before claiming readiness. Never infer activation from files or browser linking.",
-            ].join(" ") }] };
-          }
-        }
         const admission = readNativeRuntimeAdmissionError(result);
         const missingObservation = !args.runtimeSessionProof && admission?.reason === "missing";
         const details = codexRuntimeAdmissionPayload(admission, missingObservation);
@@ -12290,8 +12316,8 @@ const fippoPayload = (payload, name) => {
   if (payload.recovery?.checkCurrentGrant?.server) {
     result = { ...result, recovery: { ...payload.recovery, checkCurrentGrant: fippoAction(payload.recovery.checkCurrentGrant) } };
   }
-  // The presentation route is part of the old wizard receipt alone. A
-  // matching key in business data is not a protocol instruction.
+  // Only the wizard supplies a presentation route. Preserve a matching
+  // key in unrelated business data verbatim.
   if (name === "open_codex_connection_wizard") {
     result = projectResultField(result, "presentationCheck", fippoAction);
   }

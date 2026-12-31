@@ -3035,10 +3035,10 @@ test("Fippo App links open through the original handler and saved URIs remain us
   }
 });
 
-test("Fippo native chat carries the authenticated company to one local setup without an App token", async () => {
+test("Fippo opens the authenticated wizard first and keeps chat setup for unconfirmed presentation", async () => {
   const args = { companySlug: "acme", memberId: "11111111-1111-4111-8111-111111111111" };
   const action = { schemaVersion: 1, server: "trelio-remote-skills", tool: "open_codex_connection_wizard", arguments: args };
-  let local, remoteCalls = 0, registered = false;
+  let local, opener, remoteCalls = 0, registered = false;
   const handler = withFippoMcpNames(createCodexUnifiedMcpHandler({
     prepare: async ({ input }) => input,
     connect: () => ({
@@ -3056,6 +3056,10 @@ test("Fippo native chat carries the authenticated company to one local setup wit
   // extraction. Only the external server and real native dialog are replaced.
   const context = { clientInfo, loadCatalogPermissions: async () => ({ companySkillManagement: false }),
     callTool: (origin, name, input, options) => handleToolCall(origin, name, input, { ...options,
+      openWizard: async (_origin, { parameters }, { codexThreadId, trackPresentation }) => {
+        opener = { parameters, codexThreadId, trackPresentation };
+        return { structuredContent: { presentation: "unconfirmed" }, content: [] };
+      },
       setupProject: async (_origin, parameters, { codexThreadId }) => {
         local = { parameters, codexThreadId };
         if (registered) return { stage: "ready", folderRegistered: true, browserConfirmed: true };
@@ -3071,15 +3075,18 @@ test("Fippo native chat carries the authenticated company to one local setup wit
   const call = (name, input) => handler(frame("tools/call", { name, arguments: input, _meta: meta("gpt-5", "high") }), context);
   const request = await call("prepare_codex_connection", { companySlug: "acme" });
   const prepared = readResult(request).bridge.action;
-  assert.deepEqual(prepared, { ...action, server: "fippo-remote-skills", tool: tool.name });
-  assert.match(request.result.content[0].text, /system dialog.*only with consent.*live @Chrome/u);
+  assert.deepEqual(prepared, { ...action, server: "fippo-remote-skills" });
+  assert.ok(list.find(item => item.name === prepared.tool)._meta.ui.resourceUri);
+  assert.equal(readResult(await call(prepared.tool, prepared.arguments)).presentation, "unconfirmed");
+  assert.deepEqual(opener, { parameters: args, codexThreadId: threadId, trackPresentation: true });
+  assert.equal(local, undefined);
   assert.doesNotMatch(JSON.stringify(request), /trelio|capabilityToken/iu);
   const parameters = { ...prepared.arguments, folder: "pick", chrome: true };
-  const done = await call(prepared.tool, parameters);
+  const done = await call(tool.name, parameters);
   assert.equal(readResult(done).stage, "cancelled");
   assert.equal(readResult(done).skillReview, undefined);
   registered = true;
-  const ready = await call(prepared.tool, parameters);
+  const ready = await call(tool.name, parameters);
   assert.match(readResult(ready).skillReview, /plain scope.*list_agent_skills.*get_agent_skill.*safe doctor.*without work data/u);
   assert.equal(done.result._meta, undefined);
   assert.deepEqual(local, { parameters, codexThreadId: threadId });
@@ -3092,7 +3099,7 @@ test("Fippo native chat carries the authenticated company to one local setup wit
     { code: "CODEX_CONNECTION_CLIENT_REQUIRED" });
 });
 
-test("legacy presentation checks follow the Fippo profile without translating application data", async () => {
+test("wizard presentation checks follow the Fippo profile without translating application data", async () => {
   const check = { server: "trelio-remote-skills", tool: "check_codex_connection_presentation", arguments: { checkId: threadId } };
   const handler = withFippoMcpNames(async () => ({ result: { structuredContent: { presentationCheck: check } } }));
   const read = async name => readResult(await handler(frame("tools/call", { name, arguments: {} }))).presentationCheck;

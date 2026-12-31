@@ -5052,6 +5052,13 @@ const readProtectedWindowsBridgeSession = async (origin, credential) => {
   return unprotectWindowsBridgeSessionToken(origin, protectedSession.ciphertext);
 };
 
+// Setup, login and credential reconciliation must agree on what the
+// authenticated endpoint actually rejected. A proxy's bare 401, an OAuth
+// challenge or a caller-supplied error code cannot retire a device.
+export const isRejectedBridgeSessionError = error => error instanceof TrelioApiError
+  && error.statusCode === 401
+  && ["BRIDGE_SESSION_INVALID", "BRIDGE_SESSION_REQUIRED"].includes(error.code);
+
 const probeBridgeSessionToken = async (origin, token, { signal } = {}) => {
   try {
     // Compatibility is the smallest authenticated read shared by every bridge
@@ -5063,11 +5070,7 @@ const probeBridgeSessionToken = async (origin, token, { signal } = {}) => {
     });
     return { status: "ready" };
   } catch (error) {
-    if (
-      error instanceof TrelioApiError
-      && error.statusCode === 401
-      && ["BRIDGE_SESSION_INVALID", "BRIDGE_SESSION_REQUIRED"].includes(error.code)
-    ) {
+    if (isRejectedBridgeSessionError(error)) {
       return { status: "invalid", error };
     }
     // A transport failure, hard version gate or server error says nothing
@@ -5087,11 +5090,7 @@ const selfRevokeBridgeSessionToken = async (origin, token, { signal } = {}) => {
     });
     return true;
   } catch (error) {
-    if (
-      error instanceof TrelioApiError
-      && error.statusCode === 401
-      && ["BRIDGE_SESSION_INVALID", "BRIDGE_SESSION_REQUIRED"].includes(error.code)
-    ) {
+    if (isRejectedBridgeSessionError(error)) {
       // A session that disappeared between the read-only probe and revoke is
       // already safe to forget locally.
       return true;
@@ -8043,12 +8042,7 @@ export const requireToken = async (origin, options = {}) => {
  * It must never replay a Workspace/provider mutation after an ambiguous reply.
  */
 export const recoverRejectedBridgeSession = async (origin, token, error, options = {}) => {
-  if (
-    !String(token || "").startsWith("twb_")
-    || !(error instanceof TrelioApiError)
-    || error.statusCode !== 401
-    || !["BRIDGE_SESSION_INVALID", "BRIDGE_SESSION_REQUIRED"].includes(error.code)
-  ) {
+  if (!String(token || "").startsWith("twb_") || !isRejectedBridgeSessionError(error)) {
     throw error;
   }
 

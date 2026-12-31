@@ -6099,6 +6099,28 @@ test("context instruction reads preserve native scope/proof refusals and plain-p
   }
 });
 
+test("local instruction admission offers login only on a typed device rejection", async () => {
+  const failure = new TrelioApiError(401, "private failure", null, "BRIDGE_SESSION_INVALID");
+  for (const route of ["context", "action"]) {
+    let calls = 0;
+    const run = (nativeTool, error) => handleToolCall("https://trelio.example", "continue_trelio_local_action", {
+      schemaVersion: 1, route, parameters: {
+        operation: "native_read", companySlug: "example", nativeTool, arguments: { companySlug: "example" },
+      },
+    }, { localActionOperation: async () => { calls++; throw error; } });
+    const response = await run("get_agent_instructions", failure);
+    assert.equal(calls, 1);
+    assert.equal(response.isError, true);
+    const recovery = JSON.parse(response.content[0].text);
+    assert.equal(recovery.details.stage, "read_instructions");
+    assert.equal(recovery.nextCall.arguments.operation, "login");
+    assert.doesNotMatch(JSON.stringify(response), /private failure/u);
+    const unrelated = new TrelioApiError(401, "OAuth", null, "OAUTH_REQUIRED");
+    await assert.rejects(run("get_agent_instructions", unrelated), error => error === unrelated);
+    if (route === "action") await assert.rejects(run("update_task_title", failure), error => error === failure);
+  }
+});
+
 test("context instruction routing cannot execute writes or guess a missing native_read operation", async () => {
   for (const [nativeTool, operation] of [
     ["publish_agent_instructions", "native_read"],
