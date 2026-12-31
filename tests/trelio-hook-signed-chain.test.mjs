@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
+import { once } from "node:events";
 import fs from "node:fs/promises";
 import { createServer } from "node:http";
 import os from "node:os";
@@ -187,7 +188,7 @@ test("stable loader reaches the signed package for legacy hooks, Codex diagnosti
       const pointerPath = path.join(config, "host-runtimes/current.json");
       const pointerBefore = await fs.readFile(pointerPath, "utf8");
       if (index === 0) for (const [server, profile] of [["fippo-runtime", "fippo"], ["trelio-runtime", "unified"]]) {
-        await shellTest.test(`the install receipt diagnoses a broken MCP command for ${server}`, async () => {
+        await shellTest.test(`the install receipt diagnoses a broken MCP command for ${server}`, async diagnostics => {
           const codexHome = path.join(home, `doctor's profile ${profile}`);
           // A disabled plugin marks a profile that may own historical App
           // cards. Let the signed installer choose its actual registrations.
@@ -200,8 +201,10 @@ test("stable loader reaches the signed package for legacy hooks, Codex diagnosti
             path.join(pluginDirectory, "scripts/trelio-host-runtime-loader.mjs"), "bridge", "codex", "install",
           ], { ...environment, CODEX_HOME: codexHome });
           assert.equal(standalone.code, 0, standalone.stderr);
-          const { configurationPath, diagnosticCommand, serverName } = JSON.parse(standalone.stdout);
-          assert.equal(serverName, server);
+          const { configurationPath, diagnosticCommand, serverName, compatibilityServerNames } = JSON.parse(standalone.stdout);
+          assert.equal(serverName, "fippo-runtime");
+          assert.deepEqual(compatibilityServerNames, server === "trelio-runtime"
+            ? ["trelio-runtime", "trelio-runtime-local"] : undefined);
           assert.equal(configurationPath, path.join(codexHome, "config.toml"));
           const diagnose = () => runProcess(diagnosticCommand.command, diagnosticCommand.args, environment);
           const healthy = await diagnose();
@@ -211,9 +214,53 @@ test("stable loader reaches the signed package for legacy hooks, Codex diagnosti
           assert.equal(healthyReport.configuration.status, "configured");
           assert.equal(healthyReport.hostRuntime.loadedVersion, "0.0.0");
 
-          // Break only the model-facing command. The independent terminal
-          // launcher and any historical App registration must remain intact.
+          // Break the visible server in a fresh profile, then the hidden
+          // unified alias in a migrated one. Doctor must name the actual
+          // broken entry without changing the other registrations.
           const healthyConfig = await fs.readFile(configurationPath, "utf8");
+          if (profile === "unified") await diagnostics.test("signed runtime migrates on initialize and honors each saved launcher", async () => {
+            // An active stdio client keeps stdin open. Closing it alongside
+            // initialize deliberately cancels a still-pending migration.
+            // Exercise the installed loader, package and broker, including
+            // the aliased HOME. No production credentials or tools are used.
+            const env = { ...environment, CODEX_HOME: codexHome };
+            for (const key of ["CLAUDE_PLUGIN_ROOT", "PLUGIN_ROOT", "TRELIO_WORKSPACE_DISABLE_AUTO_UPDATE",
+              "FIPPO_CODEX_APP_HISTORY", "TRELIO_WORKSPACE_CLIENT_PROFILE", "CLAUDE_ENV_FILE"]) delete env[key];
+            const previous = healthyConfig.slice(healthyConfig.indexOf("[mcp_servers.trelio-runtime]"))
+              .replace('env.FIPPO_CODEX_APP_HISTORY = "1"\n', "")
+              .replace('["direct","deferred","code_mode"]', "[]");
+            await fs.writeFile(configurationPath, previous);
+            const args = JSON.parse(previous.match(/^args = (.*)$/mu)[1]);
+            const frame = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize",
+              params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "codex-mcp-client" } } }) + "\n";
+            const child = spawn(diagnosticCommand.command, args, { env, windowsHide: true, timeout: 35_000 });
+            const closed = once(child, "close");
+            let stdout = "", stderr = "";
+            child.stdout.on("data", chunk => { stdout += chunk; });
+            child.stderr.on("data", chunk => { stderr += chunk; });
+            child.stdin.write(frame);
+            let updated = previous;
+            try {
+              while (updated === previous && child.exitCode === null && child.signalCode === null) {
+                await new Promise(resolve => setTimeout(resolve, 50));
+                updated = await fs.readFile(configurationPath, "utf8");
+              }
+            } finally {
+              child.stdin.end();
+              assert.equal((await closed)[0], 0, stderr);
+            }
+            assert.match(JSON.parse(stdout).result.instructions, /mcp__trelio_runtime/u);
+            assert.match(updated, /env\.FIPPO_CODEX_APP_HISTORY = "1"/u);
+            const next = JSON.parse(updated.split("[mcp_servers.fippo-runtime]")[1].match(/^args = (.*)$/mu)[1]);
+            assert.deepEqual(next, [args[0], "mcp", "--codex", "fippo"]);
+            const visible = await runProcess(diagnosticCommand.command, next, env, frame);
+            const hidden = await runProcess(diagnosticCommand.command, args, { ...env, FIPPO_CODEX_APP_HISTORY: "1" }, frame);
+            assert.equal(visible.code, 0, visible.stderr);
+            assert.equal(hidden.code, 0, hidden.stderr);
+            assert.match(JSON.parse(visible.stdout).result.instructions, /mcp__fippo_runtime/u);
+            assert.equal(JSON.parse(hidden.stdout).result.instructions, undefined);
+            assert.equal(await fs.readFile(configurationPath, "utf8"), updated);
+          });
           const missingCommand = path.join(home, "private-fixture-command-does-not-exist");
           const registration = `[mcp_servers.${server}]\ncommand = `;
           const brokenConfig = healthyConfig.replace(registration + JSON.stringify(diagnosticCommand.command),

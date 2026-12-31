@@ -20,6 +20,11 @@ export const CODEX_RUNTIME_LOCAL_SERVER = "trelio-runtime-local";
 export const CODEX_RUNTIME_REMOTE_NAMESPACE = "mcp__trelio_runtime";
 export const CODEX_RUNTIME_LOCAL_NAMESPACE = "mcp__trelio_runtime_local";
 export const CODEX_RUNTIME_UNIFIED_PROFILE = "unified";
+// Compatibility registry: codex-unified-mcp-app-route. Keep the existing
+// --codex unified argv even on rollback. A new CLI selector would make an
+// older signed host reject the saved App server before reading any card.
+// This flag can only narrow the catalogue, never authorize a call.
+export const CODEX_APP_HISTORY_ENV = "FIPPO_CODEX_APP_HISTORY";
 export const CODEX_RUNTIME_UNIFIED_ROUTING_INSTRUCTIONS =
   "In current Codex both Fippo routes, trelio and trelio-remote-skills, use mcp__trelio_runtime. Call the exact selected tool directly or via Code Mode. Keep the server-selected route, validated seed and required original arguments unchanged. If an older loaded chat exposes the local tool only under mcp__trelio_runtime_local, use that tool there. ";
 export const CODEX_RUNTIME_ROUTING_INSTRUCTIONS =
@@ -966,6 +971,8 @@ const writeCodexConfigAtomically = async ({
 };
 
 const CODEX_WORKSPACES_PLUGIN_ID = "trelio-agent-workspaces@trelio-plugins";
+const historySetting = "env." + CODEX_APP_HISTORY_ENV;
+const hiddenFromModel = ["direct", "deferred", "code_mode"];
 const CODEX_STANDALONE_ENV_VARS = Object.freeze([
   "CODEX_MCP_NODE_PATH", "CODEX_BROWSER_USE_NODE_PATH", "CODEX_ELECTRON_RESOURCES_PATH", "CODEX_CLI_PATH",
   "CODEX_HOME", "XDG_CACHE_HOME", "HOME", "USERPROFILE", "LOCALAPPDATA", "PATH",
@@ -982,10 +989,13 @@ const standaloneCodexServers = ({ nodePath, loaderPath }) => {
   });
   return new Map([
     [FIPPO_RUNTIME_SERVER, server(FIPPO_RUNTIME_PROFILE, [])],
-    [CODEX_RUNTIME_REMOTE_SERVER, server(CODEX_RUNTIME_UNIFIED_PROFILE, [])],
-    // A saved App addresses its original registration. Omit all three model
-    // surfaces, while retaining native App resource/read and action dispatch.
-    [CODEX_RUNTIME_LOCAL_SERVER, server("app-compat", ["direct", "deferred", "code_mode"])],
+    // Historical Apps address both the original server AND the original
+    // resource. Split and unified cards can even use the same action names
+    // for different owners. Never redirect one registration to the other.
+    [CODEX_RUNTIME_REMOTE_SERVER, {
+      ...server(CODEX_RUNTIME_UNIFIED_PROFILE, hiddenFromModel), [historySetting]: "1",
+    }],
+    [CODEX_RUNTIME_LOCAL_SERVER, server("app-compat", hiddenFromModel)],
   ]);
 };
 
@@ -1029,10 +1039,11 @@ const inspectCodexStandaloneConfig = (source, { nodePath, loaderPath, reinstall 
   // explicit installer can prepare a replacement after staging its own files.
   const previousLoaders = reinstall ? previousCodexLoaderPaths(loaderPath) : [];
   const seen = new Map();
-  // Only an explicit install applies upgrades. Diagnostics can recognize
-  // older managed registrations without changing config.toml. Keep exact
-  // value spans so comments, quoting and neighbouring settings survive.
+  // Doctor parses the same snapshots without applying any edits. Only the
+  // explicit installer may replace a loader. Background migration reuses
+  // the exact executable and loader that started the live unified server.
   const registrationEdits = [];
+  let visibleLegacyServer = false;
   const statements = scanTomlStatements(source);
   const pluginIds = [CODEX_WORKSPACES_PLUGIN_ID];
   const pluginAssignments = new Map();
@@ -1047,11 +1058,28 @@ const inspectCodexStandaloneConfig = (source, { nodePath, loaderPath, reinstall 
     }
     const key = isTable ? tablePath : assignment && tablePath ? [...tablePath, ...assignment.keyPath] : null;
     if (keyPathStartsWith(key, ["mcp_servers"]) && servers.has(key[1])) {
-      const [, name, field] = key;
+      const [, name] = key;
+      // The installer writes one dotted env key. Never interpret a quoted
+      // literal "env.X", another variable, or a custom environment as ours.
+      const field = keyPathEquals(key.slice(2), ["env", CODEX_APP_HISTORY_ENV])
+        ? historySetting : key.length === 3 && key[2] !== historySetting ? key[2] : undefined;
       const expected = servers.get(name);
-      // Only the visible Fippo server has an empty exclusion list.
-      // Validate the complete table before applying any collected edit.
       const upgrade = ({ valueStart, closingIndex, values }, current) => {
+        if (name === CODEX_RUNTIME_REMOTE_SERVER && field === "omit_tools_from"
+          && (!current.length || keyPathEquals(current, ["deferred"]))) {
+          // Those two lists are the exact former defaults. Keep the command,
+          // its arguments and comments in place, including a trailing comment
+          // on this line. Apply only after validating the entire profile.
+          visibleLegacyServer = true;
+          registrationEdits.push({
+            offset: statement.start, end: statement.start,
+            text: historySetting + ' = "1"' + (source.includes("\r\n") ? "\r\n" : "\n"),
+          }, {
+            offset: statement.start + valueStart, end: statement.start + closingIndex + 1,
+            text: JSON.stringify(hiddenFromModel),
+          });
+          return true;
+        }
         if (field === "omit_tools_from" && expected.omit_tools_from.length === 0
           && keyPathEquals(current, ["deferred"])) {
           registrationEdits.push({
@@ -1073,7 +1101,7 @@ const inspectCodexStandaloneConfig = (source, { nodePath, loaderPath, reinstall 
         && matchesStandaloneSetting(statement.text, assignment.equalsIndex, 60);
       if (isTable && !arrayTable && key.length === 2 && !seen.has(name)) {
         seen.set(name, new Set());
-      } else if (!isTable && key.length === 3 && tablePath.length === 2 && seen.has(name)
+      } else if (!isTable && field && tablePath.length === 2 && seen.has(name)
         && Object.hasOwn(expected, field) && !seen.get(name).has(field)
         && (previousStartup || matchesStandaloneSetting(statement.text, assignment.equalsIndex, expected[field], upgrade))) {
         if (previousStartup) {
@@ -1106,26 +1134,27 @@ const inspectCodexStandaloneConfig = (source, { nodePath, loaderPath, reinstall 
   }
 
   for (const [name, fields] of seen) {
-    if (fields.size !== Object.keys(servers.get(name)).length) {
+    const original = name === CODEX_RUNTIME_REMOTE_SERVER && visibleLegacyServer;
+    const required = Object.keys(servers.get(name)).filter(key => !original || key !== historySetting);
+    if (fields.size !== required.length || required.some(key => !fields.has(key))) {
       failUnsupported(`Неполная регистрация MCP ${name}. Сохраните её и разрешите конфликт.`);
     }
   }
-  {
-    // Saved App cards route back by server name. Even a disabled plugin or a
-    // single remaining half of a split registration is historical evidence.
-    // Once installed, the explicit registration wins on every subsequent run.
-    const legacy = seen.has(CODEX_RUNTIME_REMOTE_SERVER) || seen.has(CODEX_RUNTIME_LOCAL_SERVER);
-    if (legacy && seen.has(FIPPO_RUNTIME_SERVER)) {
-      failUnsupported("Две регистрации MCP для Fippo. Сохраните подключение, через которое открывали карточки.");
-    }
-    if (legacy || (!seen.has(FIPPO_RUNTIME_SERVER) && pluginAssignments.size)) {
-      servers.delete(FIPPO_RUNTIME_SERVER);
-    } else {
-      servers.delete(CODEX_RUNTIME_REMOTE_SERVER);
-      servers.delete(CODEX_RUNTIME_LOCAL_SERVER);
-    }
+  // An existing second visible server has independent user intent. Only the
+  // exact App-only registration can coexist with the new visible server.
+  if (visibleLegacyServer && seen.has(FIPPO_RUNTIME_SERVER)) {
+    failUnsupported("Две видимые регистрации MCP для Fippo. Сохраните подключение, через которое открывали карточки.");
   }
-  return { servers, seen, pluginAssignments, registrationEdits };
+  // A verified plugin migration may also start alongside a clean direct
+  // installation. Preserve the plugin's cards when disabling it in that case.
+  const history = seen.has(CODEX_RUNTIME_REMOTE_SERVER) || seen.has(CODEX_RUNTIME_LOCAL_SERVER)
+    || [...pluginAssignments.values()].some(entry => entry.value === "true")
+    || (!seen.has(FIPPO_RUNTIME_SERVER) && pluginAssignments.size > 0);
+  if (!history) {
+    servers.delete(CODEX_RUNTIME_REMOTE_SERVER);
+    servers.delete(CODEX_RUNTIME_LOCAL_SERVER);
+  }
+  return { servers, seen, pluginAssignments, registrationEdits, visibleLegacyServer };
 };
 
 const CODEX_PLUGIN_MIGRATION_MESSAGE =
@@ -1136,7 +1165,11 @@ export const diagnoseCodexStandaloneMcp = async ({ configPath, nodePath, loaderP
   // This examines the saved profile even if Codex cannot launch either server.
   try {
     const state = await readCodexConfig(configPath);
-    const { servers, seen, pluginAssignments } = inspectCodexStandaloneConfig(state.source, { nodePath, loaderPath });
+    const { servers, seen, pluginAssignments, visibleLegacyServer } =
+      inspectCodexStandaloneConfig(state.source, { nodePath, loaderPath });
+    // A pre-update profile remains usable until its next restart. A read-only
+    // doctor must not turn a pending rename into an authorization failure.
+    if (visibleLegacyServer) servers.delete(FIPPO_RUNTIME_SERVER);
     const missingServers = [...servers.keys()].filter(name => !seen.has(name));
     const issue = [...pluginAssignments.values()].some(entry=>entry.value==="true")
       ? { code: "TRELIO_CODEX_PLUGIN_MIGRATION_REQUIRED", message: CODEX_PLUGIN_MIGRATION_MESSAGE }
@@ -1152,12 +1185,17 @@ export const diagnoseCodexStandaloneMcp = async ({ configPath, nodePath, loaderP
   }
 };
 
-export const buildCodexStandaloneMcpPatch = (source, { nodePath, loaderPath, migratePlugin = false, }) => {
-  const { servers, seen, pluginAssignments, registrationEdits } = inspectCodexStandaloneConfig(source, {
-    nodePath, loaderPath, reinstall: true,
+export const buildCodexStandaloneMcpPatch = (source, { nodePath, loaderPath, migratePlugin = false,
+  onlyIfLegacyStandalone = false }) => {
+  const { servers, seen, pluginAssignments, registrationEdits, visibleLegacyServer } = inspectCodexStandaloneConfig(source, {
+    nodePath, loaderPath, reinstall: !onlyIfLegacyStandalone,
   });
   const newline = source.includes("\r\n") ? "\r\n" : "\n";
   const enabledPlugins = [...pluginAssignments.values()].filter(entry=>entry.value==="true");
+  // A late initialize from another chat must neither reinstall a removed
+  // server nor take over an active plugin. Both checks use the CAS snapshot.
+  if (onlyIfLegacyStandalone && (!visibleLegacyServer || !seen.has(CODEX_RUNTIME_LOCAL_SERVER)
+    || enabledPlugins.length)) return null;
   if (enabledPlugins.length && !migratePlugin) {
     throw new CodexRoutingConfigError("TRELIO_CODEX_PLUGIN_MIGRATION_REQUIRED", CODEX_PLUGIN_MIGRATION_MESSAGE);
   }
@@ -1181,12 +1219,15 @@ export const buildCodexStandaloneMcpPatch = (source, { nodePath, loaderPath, mig
       "",
     ].join(newline);
   }
-  return { nextSource, migratedPlugin, ...(servers.has(FIPPO_RUNTIME_SERVER) ? { serverName: FIPPO_RUNTIME_SERVER } : {}) };
+  return { nextSource, migratedPlugin, serverName: FIPPO_RUNTIME_SERVER,
+    ...(servers.has(CODEX_RUNTIME_REMOTE_SERVER) && {
+      compatibilityServerNames: [CODEX_RUNTIME_REMOTE_SERVER, CODEX_RUNTIME_LOCAL_SERVER],
+    }) };
 };
 
 export const configureCodexStandaloneMcp = async ({
   nodePath, loaderPath, migratePlugin = false, verifyMigration,
-  onlyIfPluginEnabled = false, signal,
+  onlyIfPluginEnabled = false, onlyIfLegacyStandalone = false, signal,
   configPath = resolveCodexConfigPath(), filesystem = fs,
 }) => {
   if (![nodePath, loaderPath].every(value => typeof value === "string" && path.isAbsolute(value)
@@ -1195,11 +1236,11 @@ export const configureCodexStandaloneMcp = async ({
       "Для MCP Codex нужны абсолютные пути к Node.js и загрузчику.");
   }
   const state = await readCodexConfig(configPath, filesystem);
-  const patch = buildCodexStandaloneMcpPatch(state.source, { nodePath, loaderPath, migratePlugin, });
+  const patch = buildCodexStandaloneMcpPatch(state.source, { nodePath, loaderPath, migratePlugin, onlyIfLegacyStandalone });
   // An existing session can outlive an uninstall or another process's
   // migration. Unlike an explicit install, never create or repair a direct
   // registration in that case. Use the very same snapshot as the final CAS.
-  if (onlyIfPluginEnabled && !patch.migratedPlugin) return null;
+  if (!patch || (onlyIfPluginEnabled && !patch.migratedPlugin)) return null;
   // Opt-in alone does not establish that older App calls used these names.
   // Qualify the loaded plugin before replacing the exact config snapshot.
   if (patch.migratedPlugin && await verifyMigration?.() !== true) {
@@ -1213,11 +1254,11 @@ export const configureCodexStandaloneMcp = async ({
     currentSha256: sha256(state.bytes),
     nextBytes: Buffer.from((state.bom ? "\ufeff" : "") + patch.nextSource, "utf8"),
   } });
-  // Квитанция называет именно те серверы, которые выбрал план установки.
-  // Старым карточкам App нужен второй адрес для сохранённых действий.
-  return { configurationPath: configPath,
-    ...(patch.serverName ? { serverName: patch.serverName } : {
-      serverName: CODEX_RUNTIME_REMOTE_SERVER, compatibilityServerName: CODEX_RUNTIME_LOCAL_SERVER,
+  // Keep the singular receipt field for clients which use it to reopen
+  // split cards. The full list also accounts for previous unified cards.
+  return { configurationPath: configPath, serverName: patch.serverName,
+    ...(patch.compatibilityServerNames && {
+      compatibilityServerName: CODEX_RUNTIME_LOCAL_SERVER, compatibilityServerNames: patch.compatibilityServerNames,
     }),
     changed, migratedPlugin: patch.migratedPlugin, restartRequired: changed };
 };

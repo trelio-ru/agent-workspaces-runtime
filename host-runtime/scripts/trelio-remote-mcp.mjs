@@ -64,7 +64,7 @@ import {
   CODEX_ROUTING_PLAN_TOOL_NAME,
   CODEX_RUNTIME_LOCAL_SERVER,
   CODEX_RUNTIME_ROUTING_INSTRUCTIONS,
-  CODEX_RUNTIME_UNIFIED_PROFILE, FIPPO_RUNTIME_PROFILE,
+  CODEX_APP_HISTORY_ENV, CODEX_RUNTIME_UNIFIED_PROFILE, FIPPO_RUNTIME_PROFILE,
   CODEX_RUNTIME_UNIFIED_ROUTING_INSTRUCTIONS,
   CODEX_TRELIO_DIRECT_TOOL_INSTRUCTIONS,
   CodexRoutingConfigError,
@@ -8584,12 +8584,18 @@ export const handleLocalMcpMessage = async (
     return { jsonrpc: "2.0", id: message.id, result: {} };
   }
   if (message.method === "tools/list") {
+    // A unified card stores the prefixed local action. A split card stores
+    // the original name. Keep this mapping identical for live and saved Apps,
+    // including the unprefixed connection wizard owned by the local host.
+    const localAppDefinition = tool => codexMcpUnified && CODEX_LOCAL_PROPOSAL_APP_TOOLS.has(tool.name)
+      ? { ...tool, name: CODEX_LOCAL_PROPOSAL_APP_TOOL_PREFIX + tool.name } : tool;
     if (codexMcpAppCompatibility) {
       // Compatibility inventory: codex-split-mcp-app-route.
       // Old Codex cards resolve the exact original server and tool on reopen.
       // Keep their App operations without a second business catalogue or
       // another OAuth/permissions lookup at startup.
-      return { jsonrpc: "2.0", id: message.id, result: { tools: LOCAL_TOOLS.filter(isAppOnlyCatalogTool) } };
+      return { jsonrpc: "2.0", id: message.id,
+        result: { tools: LOCAL_TOOLS.filter(isAppOnlyCatalogTool).map(localAppDefinition) } };
     }
     // Enumeration does not start Chromium, read its profile or require Trelio OAuth.
     const availableTools = (clientInfo?.name === "codex-mcp-client" || (!codexMcpRuntime && browserConnectionId))
@@ -8599,14 +8605,11 @@ export const handleLocalMcpMessage = async (
       && (tool.name !== taskWatchTool.name || (codexMcpRuntime && clientInfo?.name === "codex-mcp-client")
         || claudeLocalMcp || deepseekDesktop || oauthWatch(watchClient)));
     const toolsForLanguage = language => clientTools.map(tool => {
-      if (codexMcpUnified && CODEX_LOCAL_PROPOSAL_APP_TOOLS.has(tool.name)) {
-        return { ...tool, name: CODEX_LOCAL_PROPOSAL_APP_TOOL_PREFIX + tool.name };
-      }
       if (tool.name === TRELIO_LOCAL_PROPOSAL_RENDER_TOOL.name) {
         const uri = localProposalResourceUri(language, codexMcpUnified);
         return { ...tool, _meta: withProposalResource(tool._meta, uri) };
       }
-      return tool;
+      return localAppDefinition(tool);
     });
     try {
       const permissions = await loadCatalogPermissions(origin, { signal });
@@ -8679,6 +8682,12 @@ export const handleLocalMcpMessage = async (
     }
   }
   if (message.method === "tools/call") {
+    // A saved name is a route, not an alternative entry to the local
+    // business catalogue. The App handler still validates its own grant.
+    if (codexMcpAppCompatibility && !LOCAL_TOOLS.some(tool =>
+      tool.name === message.params?.name && isAppOnlyCatalogTool(tool))) {
+      return { jsonrpc: "2.0", id: message.id, error: { code: -32601, message: "Unknown local Fippo App tool" } };
+    }
     try {
       let delegated = false;
       // Only the standalone validator knows that the call stopped before
@@ -11518,6 +11527,7 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
   claudeLocal = false,
   prepare = claudeLocal ? prepareClaudeLocalMcpToolArguments : prepareCodexMcpToolArguments,
   unified = false,
+  appHistory = false,
   previewOptions = {},
   readCodexFolder,
 } = {}) => {
@@ -11593,7 +11603,11 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
         timeoutError: () => new RemoteMcpHostError("TRELIO_CODEX_CATALOG_TIMEOUT", "Catalog read deadline."),
         operation: async catalogSignal => {
           const read = () => connection.listTools(catalogSignal, { onStage });
-          const tools = await (standaloneReadRecovery ? retryCodexMcpRead(read, catalogSignal) : read());
+          const inventory = await (standaloneReadRecovery ? retryCodexMcpRead(read, catalogSignal) : read());
+          // Compatibility registry: codex-unified-mcp-app-route. Only the
+          // current native catalogue can tell which actions are App-only.
+          // Filter before building the dispatch map as well as tools/list.
+          const tools = appHistory ? inventory.filter(isAppOnlyCatalogTool) : inventory;
           // Even an uncooperative late reader cannot resurrect cached tools
           // after timeout. Each failed refresh discards the old dispatch map;
           // an older concurrent read cannot overwrite a newer observation.
@@ -11622,7 +11636,7 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
             return isCodex || claudeLocal ? { ...definition, description: description?.replace(
               "Approved PreToolUse hook injects one-use runtimeSessionProof; never supply it.",
               "The local MCP runtime supplies proof automatically; never supply it.") } : tool;
-          }), ...stableTools];
+          }), ...(appHistory ? [] : stableTools)];
         } });
       return { tools, catalogTiming: timing() };
     } catch (error) {
@@ -11687,12 +11701,17 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
         connection = connect(reviewCapabilities, { standaloneReadRecovery });
         // Leave most of the startup window to the signed loader and catalog.
         // An unavailable instruction bootstrap cannot hide the login tool.
-        const bootstrapSignal = AbortSignal.any([AbortSignal.timeout(3_000), ...(signal ? [signal] : [])]);
-        await connection.initialize?.(bootstrapSignal, observeStartupStage).catch(() => undefined);
+        if (!appHistory) {
+          const bootstrapSignal = AbortSignal.any([AbortSignal.timeout(3_000), ...(signal ? [signal] : [])]);
+          await connection.initialize?.(bootstrapSignal, observeStartupStage).catch(() => undefined);
+        }
         return reply({ protocolVersion: message.params?.protocolVersion || REMOTE_MCP_PROTOCOL_VERSION,
           serverInfo: { name: "Trelio", title: "Fippo", version: HOST_RUNTIME_VERSION },
           capabilities: { tools: { listChanged: true }, resources: {} },
-          instructions: instructions(connection.instructions?.() ?? "") });
+          // Codex can consume initialize instructions even with every tool
+          // hidden. The App lane has none. Its first RPC handles the usual
+          // OAuth handshake without an eager second instruction bootstrap.
+          ...(!appHistory && { instructions: instructions(connection.instructions?.() ?? "") }) });
       }
       if (message.method === "ping") return reply({});
       if (!connection) throw new RemoteMcpHostError("TRELIO_CODEX_CLIENT_REQUIRED", "Не согласован маршрут Codex MCP.");
@@ -11706,6 +11725,11 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
           const needsLogin = authFailure(error);
           if (!needsLogin && !(error instanceof CodexCatalogUnavailableError)) throw error;
           offeredReviewTools = isCodex;
+          // Codex may pin this list until restart. Retain the private
+          // callbacks even offline: reviewAction resolves their live App
+          // definition before use. Login, show_* and generic recovery stay
+          // exclusively on the visible server.
+          if (appHistory) return reply({ tools: bootstrapTools.filter(isAppOnlyCatalogTool) });
           if (needsLogin) return reply({ tools: bootstrapTools });
           // Erroring tools/list can make the client drop the entire server.
           // Advertise only host-owned recovery, never stale business schemas.
@@ -11749,6 +11773,11 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
       let { name, arguments: raw = {}, _meta: metadata } = message.params ?? {};
       if (typeof name !== "string" || !/^[a-z][a-z0-9_]{0,127}$/u.test(name) || !raw || typeof raw !== "object" || Array.isArray(raw)) {
         throw new RemoteMcpHostError("TRELIO_CODEX_INPUT_INVALID", "Некорректный вызов Fippo.");
+      }
+      // These bootstrap operations normally bypass toolsByName. A hidden
+      // registration cannot use them to sign in, wrap a call or run setup.
+      if (appHistory && (reservedToolNames.has(name) || nativeSetupTools.has(name))) {
+        return { jsonrpc: "2.0", id: message.id, error: { code: -32601, message: "Unknown Fippo App tool" } };
       }
       if (name === FIPPO_GUIDE_TOOL.name) {
         if (Object.keys(raw).length) throw new RemoteMcpHostError("TRELIO_CODEX_INPUT_INVALID", "Инструкция Fippo не принимает параметры.");
@@ -12080,8 +12109,8 @@ const CODEX_LOCAL_TOOL_NAMES = new Set([...LOCAL_TOOLS, TRELIO_BROWSER_TOOL]
 const isCodexLocalResource = uri => uri === CODEX_CONNECTION_RESOURCE
   || (typeof uri === "string" && uri.startsWith(LOCAL_PROPOSAL_RESOURCE_PREFIX));
 
-export const createCodexUnifiedMcpHandler = ({ local = handleLocalMcpMessage, ...options } = {}) => {
-  const remote = createCodexMcpHandler({ ...options, unified: true });
+export const createCodexUnifiedMcpHandler = ({ local = handleLocalMcpMessage, appHistory = false, ...options } = {}) => {
+  const remote = createCodexMcpHandler({ ...options, unified: true, appHistory });
   let initialized = false;
   const handler = async (message, context) => {
     if (message?.jsonrpc !== "2.0" || message.id === null || message.id === undefined) return remote(message, context);
@@ -12094,7 +12123,7 @@ export const createCodexUnifiedMcpHandler = ({ local = handleLocalMcpMessage, ..
     // Local setup and App actions must also belong to a client whose native
     // Codex initialize succeeded. A tool argument cannot establish identity.
     if (!initialized) return remote(message, context);
-    const localContext = { ...context, codexMcpRuntime: true, codexMcpUnified: true };
+    const localContext = { ...context, codexMcpRuntime: true, codexMcpUnified: true, codexMcpAppCompatibility: appHistory };
     if (message.method === "tools/call" && typeof message.params?.name === "string") {
       const { name } = message.params;
       if (name.startsWith(CODEX_LOCAL_PROPOSAL_APP_TOOL_PREFIX)) {
@@ -12364,7 +12393,9 @@ export const runCodexMcpStdioHost = ({ profile, ...options }) => withMcpConnecti
   // client may still depend on those registrations during the transition.
   migrateClientConfiguration: async () => null,
   ...(profile === FIPPO_RUNTIME_PROFILE ? { handleMessage: withFippoMcpNames(createCodexUnifiedMcpHandler(options)) }
-    : profile === CODEX_RUNTIME_UNIFIED_PROFILE ? { handleMessage: createCodexUnifiedMcpHandler(options) }
+    : profile === CODEX_RUNTIME_UNIFIED_PROFILE ? { handleMessage: createCodexUnifiedMcpHandler({
+      ...options, appHistory: (options.environment ?? process.env)[CODEX_APP_HISTORY_ENV] === "1",
+    }) }
     : profile === "remote" ? { handleMessage: createCodexMcpHandler(options) }
       : profile === "app-compat" ? {
         handleMessage: (message, context) => handleLocalMcpMessage(message, { ...context, codexMcpAppCompatibility: true }),

@@ -11,7 +11,7 @@ import { pluginDirectory } from "./test-layout.mjs";
 import { retainLoadedCodexPluginInstallation, restoreRetainedCodexPluginInstallations, startLoadedCodexPluginPreservation,
   readCodexPluginUpdateInventory, resolveInstalledCodexPluginBridge,
   validateCodexHookComponentRequirement, verifyCodexHookComponentIntegrity,
-  inspectHumanCodexHookComponent, inspectBundledPlugin, startHumanCodexPluginPreservation,
+  inspectHumanCodexHookComponent, inspectBundledPlugin, startHumanCodexPluginPreservation, installCodexStandaloneMcp,
   migrateHumanCodexHookComponent, readCodexPluginPublishedRef } from "../host-runtime/scripts/trelio-workspace.mjs";
 import { createHash } from "node:crypto";
 import { buildTrelioInstallationDiagnostic } from "../host-runtime/scripts/trelio-installation-diagnostic.mjs";
@@ -448,7 +448,10 @@ test("Codex migrates once after initialize, without blocking MCP or changing the
     assert.ok(updated.startsWith(original.replace("enabled = true", "enabled = false")));
     assert.match(updated, /\[mcp_servers\.trelio-runtime\][\s\S]*"unified"/u);
     assert.match(updated, /\[mcp_servers\.trelio-runtime-local\][\s\S]*"app-compat"/u);
-    assert.doesNotMatch(updated, /\[mcp_servers\.fippo-runtime\]/u);
+    assert.match(updated, /\[mcp_servers\.fippo-runtime\][\s\S]*"fippo"/u);
+    assert.equal(updated.match(/omit_tools_from = \[\]/gu)?.length, 1);
+    assert.equal(updated.match(/omit_tools_from = \["direct","deferred","code_mode"\]/gu)?.length, 2);
+    assert.equal(updated.match(/env\.FIPPO_CODEX_APP_HISTORY = "1"/gu)?.length, 1);
     const loader = JSON.parse(updated.match(/^args = (.*)$/mu)[1])[0];
     assert.equal(path.basename(loader), "fippo.mjs");
     await fs.access(loader);
@@ -461,6 +464,61 @@ test("Codex migrates once after initialize, without blocking MCP or changing the
     input.end();
     await host;
   }
+});
+
+test("the running unified launcher upgrades only its own intact direct profile, once, without a new download", async t => {
+  for (const branded of [false, true]) await t.test(branded ? "Fippo wrapper" : "original loader", async t => {
+    const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "codex-direct-history-")));
+    t.after(() => fs.rm(root, { recursive: true, force: true }));
+    const home = path.join(root, "Codex home"), configDirectory = path.join(root, "private");
+    const configPath = path.join(home, "config.toml");
+    await fs.mkdir(home);
+    const prefix = '[plugins."trelio-agent-workspaces@trelio-plugins"]\nenabled = false\n';
+    await fs.writeFile(configPath, prefix);
+    const previous = process.env.FIPPO_MCP_NAMES;
+    let installed;
+    try {
+      if (branded) process.env.FIPPO_MCP_NAMES = "1";
+      else delete process.env.FIPPO_MCP_NAMES;
+      installed = await installCodexStandaloneMcp({ shellRoot: pluginDirectory, configDirectory, configPath });
+    } finally {
+      if (previous === undefined) delete process.env.FIPPO_MCP_NAMES;
+      else process.env.FIPPO_MCP_NAMES = previous;
+    }
+    const loader = installed.diagnosticCommand.args[0];
+    const environment = { CODEX_HOME: home, TRELIO_PLUGIN_ROOT: path.dirname(path.dirname(loader)),
+      TRELIO_PLUGIN_VERSION: "3.2.3", ...(branded && { FIPPO_MCP_NAMES: "1" }) };
+    const start = (extra = {}, codexProfile = "unified") => {
+      const life = startHumanCodexPluginPreservation({ environment: { ...environment, ...extra }, codexProfile,
+        configDirectory, fetchPublic: () => assert.fail("automatic rename should be local") });
+      t.after(() => life.close());
+      return life;
+    };
+    const current = await fs.readFile(configPath, "utf8");
+    const old = prefix + "\n" + current.slice(current.indexOf("[mcp_servers.trelio-runtime]"))
+      .replace('env.FIPPO_CODEX_APP_HISTORY = "1"\n', "")
+      .replace('["direct","deferred","code_mode"]', "[]");
+    await fs.writeFile(configPath, old);
+    for (const life of [start({ TRELIO_WORKSPACE_DISABLE_AUTO_UPDATE: "1" }), start({ CLAUDE_CODE_ENTRYPOINT: "cli" }),
+      start({ FIPPO_CODEX_APP_HISTORY: "1" }), start({}, "fippo"), start({}, "app-compat"),
+      start({ TRELIO_PLUGIN_ROOT: pluginDirectory })]) await life.ready;
+    await start().close();
+    assert.equal(await fs.readFile(configPath, "utf8"), old);
+    const writer = t.mock.method(fs, "rename", fs.rename);
+    await Promise.all([start().ready, start().ready]);
+    const result = await fs.readFile(configPath, "utf8");
+    assert.match(result, /\[mcp_servers\.fippo-runtime\]/u);
+    assert.equal(result.split(JSON.stringify(loader)).length, 4);
+    assert.equal(result.match(/omit_tools_from = \[\]/gu)?.length, 1);
+    assert.match(result, /env\.FIPPO_CODEX_APP_HISTORY = "1"/u);
+    await start().ready;
+    assert.equal(writer.mock.calls.filter(call => call.arguments[1] === configPath).length, 1);
+    assert.equal(await fs.readFile(configPath, "utf8"), result);
+    await fs.writeFile(configPath, old);
+    await fs.appendFile(loader, "// edited launcher\n");
+    await start().ready;
+    assert.equal(await fs.readFile(configPath, "utf8"), old);
+  });
 });
 
 test("automatic Codex migration preserves refusals, edited config and the existing launcher on failure", async t => {

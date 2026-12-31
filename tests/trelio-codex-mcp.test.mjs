@@ -634,7 +634,8 @@ test("standalone and split Codex reuse the same saved grant without OAuth metada
   });
   const context = { clientInfo };
   const handlers = [createCodexMcpHandler({ connect }),
-    createCodexUnifiedMcpHandler({ connect, local: async () => null })];
+    createCodexUnifiedMcpHandler({ connect, local: async () => null }),
+    withFippoMcpNames(createCodexUnifiedMcpHandler({ connect, local: async () => null }))];
   for (const handler of handlers) {
     try {
       assert.ok((await handler(frame("initialize"), context)).result);
@@ -642,7 +643,7 @@ test("standalone and split Codex reuse the same saved grant without OAuth metada
       assert.equal(result.result.content[0].text, "existing grant accepted");
     } finally { await handler.close(); }
   }
-  assert.deepEqual(authorized, ["list_companies", "list_companies"]);
+  assert.deepEqual(authorized, ["list_companies", "list_companies", "list_companies"]);
   assert.ok(profiles.length >= 2);
   assert.equal(new Set(profiles.map(profile => JSON.stringify(profile))).size, 1);
   assert.deepEqual(profiles[0], { origin: "https://trelio.ru", clientId: "trelio_agent_workspaces_v1",
@@ -854,6 +855,133 @@ test("the historic App catalogue keeps exact tool names and needs no second perm
   assert.ok(catalog.result.tools.some(tool => tool.name === "codex_connection_app_action"));
   assert.ok(catalog.result.tools.every(tool => tool._meta.ui.visibility.join() === "app"));
   assert.ok(!catalog.result.tools.some(tool => tool.name === "continue_trelio_local_action"));
+  // In a split chat the local and remote servers used the same name.
+  // This grant must stay with the original unprefixed local handler.
+  const name = "get_task_proposal_app_state", grant = { capabilityToken: "fixture-split-grant" };
+  const calls = [];
+  await handleLocalMcpMessage(frame("tools/call", { name, arguments: grant }), {
+    ...context, callTool: async (_origin, method, args) => { calls.push([method, args]); return { content: [] }; },
+  });
+  assert.deepEqual(calls, [[name, grant]]);
+  assert.equal((await handleLocalMcpMessage(frame("tools/call", {
+    name: "continue_trelio_local_action", arguments: {},
+  }), context)).error.code, -32601);
+});
+
+test("saved unified cards keep their own routes, while only the Fippo server supplies model context", async () => {
+  const plain = "ui://trelio/task-proposals/v14.html";
+  const encrypted = "ui://trelio/task-proposals/local/unified-v3.html";
+  const read = "get_task_proposal_app_state";
+  const action = "change_app_action";
+  const remoteCalls = [], localCalls = [], opened = [];
+  const definition = (name, visibility) => ({ name, inputSchema: { type: "object" }, _meta: { ui: { visibility } } });
+  const remote = [definition("get_task", ["model"]), definition("render_task_proposals", ["model", "app"]),
+    definition(read, ["app"]), definition(action, ["app"])];
+  let failure;
+  const setup = {
+    connect: () => ({
+      initialize: async () => assert.fail("hidden profiles do not preload instructions"),
+      instructions: () => assert.fail("hidden profiles do not inject instructions"),
+      listTools: async () => {
+        if (failure) throw failure;
+        return remote;
+      },
+      listResources: async () => ({ resources: [{ uri: plain }] }),
+      readResource: async uri => { opened.push(["remote", uri]); return { contents: [{ uri }] }; },
+      call: async (name, args) => { remoteCalls.push([name, args]); return { content: [] }; },
+    }),
+  };
+  const ctx = { clientInfo, origin: "https://fixture.invalid",
+    loadCatalogPermissions: () => assert.fail("saved local Apps do not need the business catalogue"),
+    readResource: async (_origin, uri) => { opened.push(["local", uri]); return { uri }; },
+    callTool: async (_origin, name, args) => { localCalls.push([name, args]); return { content: [] }; },
+  };
+  const history = createCodexUnifiedMcpHandler({ ...setup, appHistory: true });
+  const request = (method, params) => history(frame(method, params), ctx);
+  const call = (name, args = {}) => request("tools/call", { name, arguments: args });
+  const init = await request("initialize");
+  assert.equal(init.result.instructions, undefined);
+  const list = (await request("tools/list")).result.tools;
+  assert.ok(list.length > 0 && list.every(tool => tool._meta.ui.visibility.join() === "app"));
+  for (const name of [read, action, "trelio_local_" + read, "codex_connection_app_action"]) {
+    assert.ok(list.some(tool => tool.name === name), name);
+  }
+  assert.ok(list.find(tool => tool.name === read).inputSchema.properties.localPreviewRef);
+  for (const uri of [plain, encrypted]) await request("resources/read", { uri });
+  assert.deepEqual(opened, [["remote", plain], ["local", encrypted]]);
+  const remoteGrant = { capabilityToken: "fixture-native-review-grant" };
+  const localGrant = { capabilityToken: "fixture-encrypted-review-grant" };
+  await call(read, remoteGrant);
+  await call(action, remoteGrant);
+  await call("trelio_local_" + read, localGrant);
+  for (const name of ["get_task", "render_task_proposals", "trelio_connect", "get_fippo_guide",
+    "trelio_read", "trelio_call_tool", "prepare_codex_connection", "continue_trelio_workspace_action"]) {
+    const refused = await call(name);
+    assert.ok(refused.error || refused.result.isError, name);
+  }
+  assert.deepEqual(remoteCalls, [[read, remoteGrant], [action, remoteGrant]]);
+  assert.deepEqual(localCalls, [[read, localGrant]]);
+  // Sign-out must not expose bootstrap/recovery tools or allow the old
+  // authenticated dispatch map to be used for a saved action.
+  for (failure of [new RemoteMcpHostError("TRELIO_CODEX_AUTH_REQUIRED", "fixture"),
+    Object.assign(new Error("offline"), { code: "ENOTFOUND" })]) {
+    const fallback = (await request("tools/list")).result.tools;
+    assert.ok(fallback.every(tool => tool._meta.ui.visibility.join() === "app"));
+    assert.ok(fallback.some(tool => tool.name === action));
+    assert.ok((await call(action, remoteGrant)).result.isError);
+  }
+  failure = undefined;
+  // The client pinned its offline inventory. Even a known callback must
+  // still be private, and a model wrapper must never dispatch through it.
+  const card = await call("show_change_proposal", { name: "get_task", arguments: {} });
+  assert.equal(card.error.code, -32601);
+  remote[3] = definition(action, ["model"]);
+  assert.ok((await call(action, remoteGrant)).result.isError);
+  assert.equal(remoteCalls.length, 2);
+  remote[3] = definition(action, ["app"]);
+  await call(action, remoteGrant);
+  assert.deepEqual(remoteCalls.slice(2), [[action, remoteGrant]]);
+  await history.close();
+});
+
+test("the installed stdio profiles expose one copy of the Fippo instructions and tool schemas", async () => {
+  const inventory = async (profile, environment = {}) => {
+    const input = new PassThrough(), output = new PassThrough();
+    const host = runCodexMcpStdioHost({ profile, environment, inputStream: input, outputStream: output,
+      preservePlugin: () => null, startupTrace() {}, diagnosticReporter: { record() {}, close() {} },
+      connect: () => ({ instructions: () => "Fixture routing", listTools: async () => [
+        { name: "get_task", inputSchema: { type: "object" } },
+        { name: "change_app_action", _meta: { ui: { visibility: ["app"] } }, inputSchema: { type: "object" } },
+      ] }),
+      local: (message, context) => handleLocalMcpMessage(message, {
+        ...context, loadCatalogPermissions: async () => ({ companySkillManagement: false }),
+      }),
+    });
+    const request = async (id, method, params) => {
+      const response = once(output, "data");
+      input.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+      return JSON.parse(String((await response)[0])).result;
+    };
+    try {
+      const { instructions } = await request(1, "initialize", { clientInfo });
+      const { tools } = await request(2, "tools/list");
+      return { instructions, tools: tools.filter(tool => tool._meta?.ui?.visibility?.join() !== "app") };
+    } finally {
+      input.end();
+      await host;
+    }
+  };
+  const live = await inventory("fippo");
+  assert.match(live.instructions, /mcp__fippo_runtime/u);
+  assert.ok(live.tools.some(tool => tool.name === "fippo_read"));
+  assert.ok(live.tools.some(tool => tool.name === "get_task"));
+  for (const entry of [await inventory("unified", { FIPPO_CODEX_APP_HISTORY: "1" }), await inventory("app-compat")]) {
+    assert.deepEqual(entry, { instructions: undefined, tools: [] });
+  }
+  // A running older chat keeps its original unmarked connection until EOF.
+  const old = await inventory("unified");
+  assert.match(old.instructions, /mcp__trelio_runtime/u);
+  assert.ok(old.tools.some(tool => tool.name === "trelio_read"));
 });
 
 // The offline contract is a list of public views, not a substitute for

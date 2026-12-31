@@ -39,7 +39,7 @@ import { resolveVisualWorkerNode } from './trelio-visual-node.mjs';
 import { syncRunCodexConversationTitle, resolveCodexExecutable, buildCodexEnvironment, readCodexNavigationThreadId, buildDeepseekDesktopClientBundle } from "./trelio-codex-conversation.mjs";
 import {
   FIPPO_RUNTIME_SERVER, FIPPO_RUNTIME_PROFILE, CODEX_RUNTIME_LOCAL_SERVER, CODEX_RUNTIME_REMOTE_SERVER, CODEX_RUNTIME_UNIFIED_PROFILE,
-  configureCodexStandaloneMcp, diagnoseCodexStandaloneMcp, resolveCodexConfigPath,
+  CODEX_APP_HISTORY_ENV, configureCodexStandaloneMcp, diagnoseCodexStandaloneMcp, resolveCodexConfigPath,
   readCodexPluginEnablement,
 } from "./trelio-codex-routing.mjs";
 import { createFinishRecoveryMarker, hasFinishRecoveryMarker, reusableFinishHandoff } from "./trelio-workspace-finish-recovery.mjs";
@@ -1574,22 +1574,28 @@ export const diagnoseLocalPrerequisites = async (options = {}) => {
   };
 };
 
-const doctorCodexStandalone = async (options) => {
-  const codexHome = options["codex-home"];
-  if (codexHome !== undefined && (typeof codexHome !== "string" || !path.isAbsolute(codexHome))) {
-    throw new Error("Для doctor --codex-home нужен абсолютный путь к профилю Codex.");
-  }
-  const shellDigest = path.basename(LOADED_CODEX_PLUGIN_DIRECTORY);
-  const installedShell = path.join(codexStandaloneShells(installDirectory()), shellDigest);
+const loadedCodexStandaloneShell = async (directory, configDirectory) => {
+  if (!directory) return null;
+  const shellDigest = path.basename(directory);
+  const installedShell = path.join(codexStandaloneShells(configDirectory), shellDigest);
   // Match the loader's native realpath semantics on both sides. A Windows
   // junction or a short directory name can give the same directory different
   // spellings. Keep the installer's original spelling for the TOML comparison.
   const nativeRealpath = promisify(realpath.native);
   const [expectedShell, loadedShell] = /^[0-9a-f]{64}$/u.test(shellDigest)
-    ? await Promise.all([nativeRealpath(installedShell), nativeRealpath(LOADED_CODEX_PLUGIN_DIRECTORY)])
+    ? await Promise.all([nativeRealpath(installedShell), nativeRealpath(directory)])
       .catch(() => [])
     : [];
-  if (!sameLocalPath(expectedShell, loadedShell)) {
+  return expectedShell && sameLocalPath(expectedShell, loadedShell) ? installedShell : null;
+};
+
+const doctorCodexStandalone = async (options) => {
+  const codexHome = options["codex-home"];
+  if (codexHome !== undefined && (typeof codexHome !== "string" || !path.isAbsolute(codexHome))) {
+    throw new Error("Для doctor --codex-home нужен абсолютный путь к профилю Codex.");
+  }
+  const installedShell = await loadedCodexStandaloneShell(LOADED_CODEX_PLUGIN_DIRECTORY, installDirectory());
+  if (!installedShell) {
     throw new Error("TRELIO_CODEX_STANDALONE_LAUNCHER_REQUIRED: используйте команду диагностики из вывода bridge codex install.");
   }
   const configuration = await diagnoseCodexStandaloneMcp({
@@ -4784,7 +4790,19 @@ export const startHumanCodexPluginPreservation = (options = {}) => {
   const environment = options.environment ?? process.env;
   const inspectHookComponent = options.inspectHookComponent ?? inspectHumanCodexHookComponent;
   const ready = main.ready.then(async entry => {
-    if (closed || entry?.profile !== "human") return entry;
+    if (closed) return entry;
+    // A direct launcher has no plugin cache entry. Only the actual unified
+    // stdio lane can migrate it. Already-hidden aliases must stay read-only
+    // even if a later uninstall or a rollback leaves an old process running.
+    if (!entry && options.codexProfile === CODEX_RUNTIME_UNIFIED_PROFILE && !environment[CODEX_APP_HISTORY_ENV]) {
+      try {
+        await migrateLoadedCodexStandalone({ ...options, environment, signal: migrationAbort.signal });
+      } catch {
+        if (!closed) process.stderr.write("Fippo: переход на новое имя MCP отложен. Действующее подключение сохранено.\n");
+      }
+      return entry;
+    }
+    if (entry?.profile !== "human") return entry;
     const manifest = await readDiagnosticJsonFile(path.join(entry.installedPath, ".codex-plugin/plugin.json"));
     if (usesCodexMcpRuntime(manifest.value)) {
       // The ordinary dedicated host and the shared broker both reach this
@@ -22033,20 +22051,29 @@ export const verifyCodexStandaloneMigration = async ({ environment, execFileComm
  * verifies the current package and uses its original version policy. No
  * Marketplace manifest, hook, skill, OAuth file or transcript crosses over.
  */
-const stageStandaloneShell = async ({
-  claude = false,
-  shellRoot = process.env.TRELIO_PLUGIN_ROOT,
-  configDirectory = installDirectory(),
-} = {}) => {
+const readStandaloneShell = async (shellRoot, includeWrapper = false) => {
   if (!shellRoot || !path.isAbsolute(shellRoot)) throw new Error("TRELIO_CODEX_SHELL_REQUIRED");
   const sourceRoot=await fs.realpath(shellRoot);
   const names = CODEX_STANDALONE_SHELL_FILES.map(name => `scripts/${name}`);
-  const files = await Promise.all(names.map(async name => {
+  if (includeWrapper) names.push("scripts/fippo.mjs");
+  return Promise.all(names.map(async name => {
     const source = path.join(sourceRoot,name);
     const info = await fs.lstat(source);
     if (!info.isFile() || info.size > 256 * 1024) throw new Error("TRELIO_CODEX_SHELL_INVALID");
     return [name, await fs.readFile(source)];
   }));
+};
+
+const standaloneShellDigest = files => crypto.createHash("sha256")
+  .update(JSON.stringify(files.map(([name,bytes])=>[path.basename(name),bytes.toString("base64")])))
+  .digest("hex");
+
+const stageStandaloneShell = async ({
+  claude = false,
+  shellRoot = process.env.TRELIO_PLUGIN_ROOT,
+  configDirectory = installDirectory(),
+} = {}) => {
+  const files = await readStandaloneShell(shellRoot);
   return publishStandaloneShell({ files, configDirectory, claude, branded: brandedInstall() });
 };
 
@@ -22056,9 +22083,7 @@ const publishStandaloneShell = async ({ files, configDirectory, claude = false, 
   if (claude || branded) files.push(["scripts/fippo.mjs", Buffer.from(
     'process.env.FIPPO_MCP_NAMES = "1";\nconst { runLoaderCli } = await import("./trelio-host-runtime-loader.mjs");\nawait runLoaderCli();\n'
   )]);
-  const digest = crypto.createHash("sha256")
-    .update(JSON.stringify(files.map(([name,bytes])=>[path.basename(name),bytes.toString("base64")])))
-    .digest("hex");
+  const digest = standaloneShellDigest(files);
   // Automatic migration obtains files independently of the running shell.
   // Verify the entire selected bundle (including our own wrapper) against
   // the pin in the signed runtime before publishing even the first byte.
@@ -22152,6 +22177,34 @@ const readCodexBootstrapMirror = async ({ mirror, root, readGit, signal }) => {
   }
 };
 
+const codexMigrationDisabled = environment =>
+  environment.TRELIO_WORKSPACE_DISABLE_AUTO_UPDATE === "1" || environment.TRELIO_WORKSPACE_CLIENT_PROFILE
+    || environment.CLAUDE_CODE_ENTRYPOINT || environment.CLAUDE_ENV_FILE;
+
+// Compatibility registry: codex-unified-mcp-app-route. Both generations
+// of direct launchers forward the MCP argv verbatim. Reuse the installed
+// wrapper (or the original four-file loader) without fetching another one,
+// moving the OAuth store, scanning other profiles or restarting this chat.
+const migrateLoadedCodexStandalone = async ({ environment, signal, configDirectory = installDirectory() }) => {
+  if (codexMigrationDisabled(environment)) return;
+  const directory = await loadedCodexStandaloneShell(environment.TRELIO_PLUGIN_ROOT, configDirectory);
+  if (!directory) return;
+  const branded = environment.FIPPO_MCP_NAMES === "1";
+  const loaderPath = path.join(directory, "scripts", branded ? "fippo.mjs" : CODEX_STANDALONE_SHELL_FILES[0]);
+  const { withMirrorRetentionLock } = await import("./trelio-mirror-retention.mjs");
+  return withMirrorRetentionLock(path.dirname(codexStandaloneShells(configDirectory)), async () => {
+    // A directory with the right name can contain a local edit or a partial
+    // install. Do not adopt it as a new server. The installer checks the
+    // current TOML separately and fences its exact bytes through rename.
+    const files = await readStandaloneShell(directory, branded);
+    if (standaloneShellDigest(files) !== path.basename(directory)) return;
+    return configureCodexStandaloneMcp({
+      configPath: resolveCodexConfigPath({ environment }), nodePath: process.execPath, loaderPath,
+      onlyIfLegacyStandalone: true, signal,
+    });
+  }, { signal });
+};
+
 // Only a loaded human Codex plugin reaches this function. Split registrations
 // have two independent processes, and the same user can open several chats.
 // Serialize them in the private shell store, then let the existing installer
@@ -22161,8 +22214,7 @@ const migrateLoadedCodexPlugin = async ({
   execFileCommand = execFileAsync, resolveExecutable = resolveCodexExecutable, readGit = runGit,
   fetchPublic = globalThis.fetch,
 }) => {
-  if (environment.TRELIO_WORKSPACE_DISABLE_AUTO_UPDATE === "1" || environment.TRELIO_WORKSPACE_CLIENT_PROFILE
-    || environment.CLAUDE_CODE_ENTRYPOINT || environment.CLAUDE_ENV_FILE) return;
+  if (codexMigrationDisabled(environment)) return;
   const root = path.dirname(codexStandaloneShells(configDirectory));
   const loaderPath = path.join(codexStandaloneShells(configDirectory), codexBootstrapDigest, "scripts", "fippo.mjs");
   await ensurePrivateDirectory(root);

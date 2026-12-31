@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import fs from "node:fs/promises";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -27,7 +28,20 @@ const standalonePaths = { nodePath: path.resolve("fixture/Node 22/node.exe"),
 const legacyMainPlugin = '[plugins."trelio-agent-workspaces@trelio-plugins"]';
 const legacyHookPlugin = '[plugins."trelio-agent-workspaces-hooks@trelio-plugins"]';
 
-test("standalone config retains the original MCP App names and excludes the history alias from every model surface", () => {
+const hidden = '["direct","deferred","code_mode"]';
+const appHistory = 'env.FIPPO_CODEX_APP_HISTORY = "1"';
+// Reproduce the previous on-disk contract independently of the installer
+// under test. A user may keep literal strings, comments or CRLF throughout.
+const originalStandalone = (options, omit = "[]") => ["unified", "app-compat"].map(profile => [
+  "[mcp_servers.trelio-runtime" + (profile === "unified" ? "" : "-local") + "]",
+  "command = " + JSON.stringify(options.nodePath),
+  "args = " + JSON.stringify([options.loaderPath, "mcp", "--codex", profile]),
+  'env_vars = ["CODEX_MCP_NODE_PATH","CODEX_BROWSER_USE_NODE_PATH","CODEX_ELECTRON_RESOURCES_PATH","CODEX_CLI_PATH","CODEX_HOME","XDG_CACHE_HOME","HOME","USERPROFILE","LOCALAPPDATA","PATH"]',
+  "omit_tools_from = " + (profile === "unified" ? omit : hidden) + " # preserve",
+  "tool_timeout_sec = 660", "startup_timeout_sec = 120", "",
+].join("\r\n")).join("\r\n");
+
+test("standalone config retains both original App names and exposes only Fippo on every model surface", () => {
   const config = [
     'model_reasoning_effort = "xhigh"',
     '[mcp_servers.other]', 'command = "keep-this"',
@@ -38,27 +52,112 @@ test("standalone config retains the original MCP App names and excludes the hist
     { code: "TRELIO_CODEX_PLUGIN_MIGRATION_REQUIRED" });
   const patch = buildCodexStandaloneMcpPatch(config, { ...standalonePaths, migratePlugin: true });
   assert.equal(patch.migratedPlugin, true);
+  assert.equal(patch.serverName, "fippo-runtime");
+  assert.deepEqual(patch.compatibilityServerNames, ["trelio-runtime", "trelio-runtime-local"]);
+  assert.equal(patch.nextSource.match(/omit_tools_from = \[\]/gu)?.length, 1);
+  assert.equal(patch.nextSource.split(hidden).length, 3);
+  assert.ok(patch.nextSource.includes(appHistory));
   assert.ok(patch.nextSource.startsWith(config.replace("true # original", "false # original")));
   assert.match(patch.nextSource, /\[mcp_servers\.trelio-runtime\]\r\n[\s\S]*"mcp","--codex","unified"/u);
   assert.match(patch.nextSource, /\[mcp_servers\.trelio-runtime-local\]\r\n[\s\S]*"mcp","--codex","app-compat"[\s\S]*omit_tools_from = \["direct","deferred","code_mode"\]/u);
   assert.deepEqual(buildCodexStandaloneMcpPatch(patch.nextSource, standalonePaths),
-    { nextSource: patch.nextSource, migratedPlugin: false });
+    { ...patch, migratedPlugin: false });
   const formatted = patch.nextSource.replace('["direct","deferred","code_mode"]', '[ "direct", "deferred", "code_mode" ]');
   assert.equal(buildCodexStandaloneMcpPatch(formatted, standalonePaths).nextSource, formatted);
   const fresh = buildCodexStandaloneMcpPatch("", standalonePaths);
   assert.doesNotMatch(fresh.nextSource, /plugins|token|runtimeSessionProof|trelio-runtime|app-compat/u);
   assert.match(fresh.nextSource, /\[mcp_servers\.fippo-runtime\][\s\S]*"mcp","--codex","fippo"/u);
   assert.equal(buildCodexStandaloneMcpPatch(fresh.nextSource, standalonePaths).nextSource, fresh.nextSource);
-  const old = patch.nextSource.slice(patch.nextSource.indexOf("[mcp_servers.trelio-runtime]"));
-  assert.equal(buildCodexStandaloneMcpPatch(old, standalonePaths).nextSource, old);
+  const combined = buildCodexStandaloneMcpPatch(config + fresh.nextSource, { ...standalonePaths, migratePlugin: true });
+  assert.deepEqual(combined.compatibilityServerNames, patch.compatibilityServerNames);
+  assert.equal(combined.nextSource.match(/omit_tools_from = \[\]/gu)?.length, 1);
+  assert.equal(combined.nextSource.split(hidden).length, 3);
+  const old = originalStandalone(standalonePaths);
   assert.throws(() => buildCodexStandaloneMcpPatch(old + fresh.nextSource, standalonePaths),
     { code: "TRELIO_CODEX_ROUTING_CONFIG_UNSUPPORTED" });
+});
+
+test("a direct update preserves old argv, edited TOML and permissions through a single conditional write", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "codex-name-migration-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const configPath = path.join(root, "config.toml");
+  const options = { ...standalonePaths, configPath, onlyIfLegacyStandalone: true };
+  const before = '\ufeff# keep\r\n[mcp_servers.notes]\r\ncommand = "unrelated"\r\n';
+  const after = '\r\n[features]\r\ncode_mode = true\r\n';
+  for (const omit of ["[]", "[ 'deferred' ]"]) {
+    const old = before + originalStandalone(options, omit) + after;
+    await writeFile(configPath, old, { mode: 0o600 });
+    const mode = (await fs.stat(configPath)).mode;
+    assert.equal((await diagnoseCodexStandaloneMcp(options)).status, "configured");
+    assert.equal(await readFile(configPath, "utf8"), old);
+    const result = await configureCodexStandaloneMcp(options);
+    assert.equal(result.restartRequired, true);
+    assert.equal(result.serverName, "fippo-runtime");
+    assert.deepEqual(result.compatibilityServerNames, ["trelio-runtime", "trelio-runtime-local"]);
+    const updated = await readFile(configPath, "utf8");
+    assert.equal((await fs.stat(configPath)).mode, mode);
+    const expected = old.replace("omit_tools_from = " + omit, appHistory + "\r\nomit_tools_from = " + hidden);
+    assert.ok(updated.startsWith(expected + "\r\n[mcp_servers.fippo-runtime]\r\n"));
+    assert.equal(updated.split(hidden).length, 3);
+    assert.equal(updated.match(/omit_tools_from = \[\]/gu)?.length, 1);
+    assert.equal((await diagnoseCodexStandaloneMcp(options)).status, "configured");
+    assert.equal(await configureCodexStandaloneMcp(options), null);
+    assert.equal((await configureCodexStandaloneMcp({ ...options, onlyIfLegacyStandalone: false })).changed, false);
+    assert.equal(await readFile(configPath, "utf8"), updated);
+    for (const changed of [
+      old.replace('"unified"', '"remote"'), old.replace('"app-compat"', '"local"'),
+      old.replace("omit_tools_from = " + omit, "omit_tools_from = ['direct']"),
+      old.replace("tool_timeout_sec = 660", "tool_timeout_sec = 900"),
+      old.replace("env_vars", 'env.FOREIGN = "private"\nenv_vars'),
+      updated.replace(appHistory, 'env.FIPPO_CODEX_APP_HISTORY = "0"'),
+      updated.replace(appHistory, ''), updated.replace(hidden, '[]'),
+      updated.replace(appHistory, '"env.FIPPO_CODEX_APP_HISTORY" = "1"'),
+      updated.replace(appHistory, appHistory + "\n" + appHistory),
+    ]) {
+      await writeFile(configPath, changed);
+      await assert.rejects(configureCodexStandaloneMcp(options), { code: "TRELIO_CODEX_ROUTING_CONFIG_UNSUPPORTED" });
+      assert.equal(await readFile(configPath, "utf8"), changed);
+    }
+  }
+  const original = originalStandalone(options);
+  for (const removed of ["", before, original.split("[mcp_servers.trelio-runtime-local]")[0],
+    original + legacyMainPlugin + "\nenabled = true\n", buildCodexStandaloneMcpPatch("", standalonePaths).nextSource]) {
+    await writeFile(configPath, removed);
+    assert.equal(await configureCodexStandaloneMcp(options), null);
+    assert.equal(await readFile(configPath, "utf8"), removed);
+  }
+});
+
+test("background rename yields to an edit or shutdown after staging the new profile", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "codex-name-stale-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const configPath = path.join(root, "config.toml");
+  const old = originalStandalone(standalonePaths), edited = old + "\n[features]\ncode_mode = true\n";
+  for (const edit of [true, false]) {
+    await writeFile(configPath, old);
+    const controller = new AbortController();
+    // The second read belongs to the existing atomic writer. Both events
+    // happen after the temp file is complete, just before replacement.
+    let reads = 0;
+    const filesystem = { ...fs, async readFile(file, ...args) {
+      if (file === configPath && ++reads === 2) {
+        if (edit) await writeFile(configPath, edited);
+        else controller.abort();
+      }
+      return readFile(file, ...args);
+    } };
+    await assert.rejects(configureCodexStandaloneMcp({
+      ...standalonePaths, configPath, onlyIfLegacyStandalone: true, filesystem, signal: controller.signal,
+    }), { code: edit ? "TRELIO_CODEX_ROUTING_PLAN_STALE" : "TRELIO_CODEX_ROUTING_WRITE_FAILED" });
+    assert.equal(await readFile(configPath, "utf8"), edit ? edited : old);
+    assert.deepEqual(await fs.readdir(root), ["config.toml"]);
+  }
 });
 
 test("standalone install upgrades only the former startup default and preserves adjacent TOML", () => {
   for (const initial of ["", legacyMainPlugin + "\r\nenabled = false\r\n"]) {
     const fresh = buildCodexStandaloneMcpPatch(initial, standalonePaths).nextSource;
-    assert.equal(fresh.match(/startup_timeout_sec = 120/gu)?.length, initial ? 2 : 1);
+    assert.equal(fresh.match(/startup_timeout_sec = 120/gu)?.length, initial ? 3 : 1);
     // A combined upgrade changes the length of multiple values. The literal
     // 60 inside comments and an unrelated MCP entry must remain untouched.
     const other = "\n[mcp_servers.other]\nstartup_timeout_sec = 60\n";
