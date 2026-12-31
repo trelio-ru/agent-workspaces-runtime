@@ -8,6 +8,8 @@ import { withNativeCodexBridge, connectionResource, withMcpConnection,
   oauthWatch, subscriptionWire, validWatchTarget, watchSkillCall } from "./trelio-runtime-chat-binding.mjs";
 import { localSearchSelections, selectedSearchLocator } from "./trelio-search-selection.mjs";
 import { createMcpStartupTrace } from "./trelio-mcp-startup-trace.mjs";
+import { codexReviewActions, codexReviewFamily, codexReviewName, codexReviewNames,
+  codexReviewResource, codexReviewTools } from "./trelio-codex-review.mjs";
 import { withBrowserAccountState, skillResourcePolicy } from "./trelio-browser-session.mjs";
 
 /**
@@ -397,7 +399,7 @@ for (const language of PROPOSAL_LANGUAGES) {
     }
   }
 }
-const withLocalProposalResource = (metadata, resourceUri) => ({
+const withProposalResource = (metadata, resourceUri) => ({
   ...metadata,
   ui: { ...metadata.ui, resourceUri },
   "openai/outputTemplate": resourceUri,
@@ -8602,7 +8604,7 @@ export const handleLocalMcpMessage = async (
       }
       if (tool.name === TRELIO_LOCAL_PROPOSAL_RENDER_TOOL.name) {
         const uri = localProposalResourceUri(language, codexMcpUnified);
-        return { ...tool, _meta: withLocalProposalResource(tool._meta, uri) };
+        return { ...tool, _meta: withProposalResource(tool._meta, uri) };
       }
       return tool;
     });
@@ -8901,7 +8903,7 @@ export const handleLocalMcpMessage = async (
       const uri = result?._meta?.ui?.resourceUri;
       const route = localizedProposalRoutes.get(uri);
       if (codexMcpUnified && (uri === TRELIO_LOCAL_PROPOSAL_RESOURCE_URI || route?.unified === false)) {
-        result._meta = withLocalProposalResource(result._meta, localProposalResourceUri(route?.language, true));
+        result._meta = withProposalResource(result._meta, localProposalResourceUri(route?.language, true));
       }
       // Provider errors remain opaque. The private marker only carries the
       // admitted response's protocol flag from before the receipt was built.
@@ -11465,7 +11467,7 @@ const frequentRemoteTools = new Set([
 const codexInstructions = (upstream, unified, guide = false) => {
   const instructions = (unified ? CODEX_RUNTIME_UNIFIED_ROUTING_INSTRUCTIONS : CODEX_RUNTIME_ROUTING_INSTRUCTIONS)
     + CODEX_RUNTIME_POLICY_INSTRUCTIONS
-    + "If the first catalogue lacks a native tool, continue in this turn. Use trelio_read for reads or exact tool discovery; use trelio_call_tool for an authorized ordinary native call with that exact schema. Preserve native App actions and verify an uncertain write before retry. "
+    + "For missing native tools use trelio_read for discovery and reads, the matching show_* tool for a card or trelio_call_tool for authorized calls. Follow card nextCall with unchanged name and arguments. Verify uncertain writes before retry. "
     // Both spellings occur on the wire. The obsolete hook instructions
     // contradict current-turn admission and refer to unavailable tools.
     + upstream.replace(SKILL_FIRST_ROUTING, "").replace(/^Codex: direct (?:Trelio|Fippo) outside functions\.exec:.*?before reporting a blocker\. /u, "")
@@ -11530,8 +11532,10 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
   const stableTools = exactTools ? [CODEX_CONNECT_TOOL, FIPPO_RECOVERY_READ_TOOL, FIPPO_RECOVERY_CALL_TOOL, FIPPO_GUIDE_TOOL] : [CODEX_CONNECT_TOOL, FIPPO_GUIDE_TOOL];
   const nativeSetupTools = isCodex ? new Map([CODEX_PAIRING_APPROVAL_TOOL, CODEX_PREPARE_CONNECTION_TOOL]
     .map(tool => [tool.name, tool])) : new Map();
-  const bootstrapTools = [...stableTools, ...nativeSetupTools.values()];
-  const reservedToolNames = new Set([...stableTools.map(tool => tool.name), CODEX_RETRY_CATALOG_TOOL.name]);
+  const bootstrapTools = [...stableTools, ...nativeSetupTools.values(),
+    ...(isCodex ? codexReviewTools(FIPPO_RECOVERY_CALL_TOOL.inputSchema) : [])];
+  const reservedToolNames = new Set([...stableTools.map(tool => tool.name), CODEX_RETRY_CATALOG_TOOL.name,
+    ...(isCodex ? codexReviewNames : [])]);
   const desktopProfile = getDesktopOAuthProfile(nativeClient);
   if (!isCodex && !desktopProfile) throw new Error("TRELIO_NATIVE_CLIENT_INVALID");
   const isClaude = nativeClient === "claude-code";
@@ -11555,6 +11559,9 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
   let connection;
   let reviewCapabilities;
   let toolsByName = null;
+  // A successful internal retry updates dispatch, not the inventory pinned
+  // by Codex. Keep the first list's private App callbacks usable as well.
+  let offeredReviewTools = false;
   let catalogGeneration = 0;
   let firstCatalogue = true;
   const catalog = async (signal, observeStage) => {
@@ -11672,6 +11679,7 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
         // Native Codex renders Apps. Never advertise a fallback interaction to
         // the remote session that this request transport cannot relay.
         toolsByName = null;
+        offeredReviewTools = false;
         firstCatalogue = true;
         catalogGeneration++;
         await connection?.close?.();
@@ -11695,8 +11703,10 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
           return reply({ tools });
         }
         catch (error) {
-          if (authFailure(error)) return reply({ tools: bootstrapTools });
-          if (!(error instanceof CodexCatalogUnavailableError)) throw error;
+          const needsLogin = authFailure(error);
+          if (!needsLogin && !(error instanceof CodexCatalogUnavailableError)) throw error;
+          offeredReviewTools = isCodex;
+          if (needsLogin) return reply({ tools: bootstrapTools });
           // Erroring tools/list can make the client drop the entire server.
           // Advertise only host-owned recovery, never stale business schemas.
           // The reason also goes in the visible tool description: _meta alone
@@ -11717,7 +11727,19 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
         catch (error) { if (authFailure(error)) return reply({ resources: [] }); throw error; }
       }
       if (message.method === "resources/read" && typeof message.params?.uri === "string") {
-        const read = readSignal => connection.readResource(message.params.uri, readSignal);
+        const uri = message.params.uri;
+        const family = isCodex && codexReviewFamily(uri);
+        const read = async readSignal => {
+          if (!family) return connection.readResource(uri, readSignal);
+          // The offline descriptor cannot predict the current version and
+          // language. Resolve them on the same authenticated connection.
+          // Only the address changes. Keep the App bytes, MIME and CSP.
+          const { resources } = await connection.listResources(readSignal);
+          const selected = codexReviewResource(family, resources);
+          if (!selected) throw new RemoteMcpHostError("TRELIO_CODEX_TOOL_UNAVAILABLE", "Карточка недоступна в текущем каталоге Fippo.");
+          const resource = await connection.readResource(selected.uri, readSignal);
+          return { ...resource, contents: resource.contents.map(item => item.uri === selected.uri ? { ...item, uri } : item) };
+        };
         return reply(await (standaloneReadRecovery ? withTrelioCallBudget(
           readSignal => retryCodexMcpRead(() => read(readSignal), readSignal), { signal },
         ) : read(signal)));
@@ -11754,7 +11776,7 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
             clientToolExposure: "not_checked",
           },
           instruction: isCodex
-            ? "Продолжите в текущем ходе. Если Codex ещё не показывает инструмент, используйте trelio_read для чтения или trelio_call_tool для обычного точного вызова. При отказе сохраните точный код и catalogEvidence. Рабочие действия не повторялись."
+            ? "Если нужного инструмента ещё нет, продолжайте через trelio_read или trelio_call_tool. Для карточки выполните nextCall с теми же name и arguments. При отказе сохраните код и catalogEvidence. Рабочие действия не повторялись."
             : "Сверьте наличие нужного инструмента в readTools и на доступных маршрутах текущего хода. Если он доступен, проверьте обычным чтением. Если каталог содержит инструмент, а Codex ещё его не показывает, повторите запрос одним новым сообщением в этом же чате. При повторном сбое сохраните catalogEvidence и результат проверки инструментов в отчёте. Рабочие действия не повторялись." }));
       }
       if (name === CODEX_CONNECT_TOOL.name) {
@@ -11770,6 +11792,8 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
 
       const recoveryRead = exactTools && name === FIPPO_RECOVERY_READ_TOOL.name;
       const recoveryCall = exactTools && name === FIPPO_RECOVERY_CALL_TOOL.name;
+      const reviewName = isCodex && codexReviewNames.has(name) ? name : undefined;
+      const reviewAction = offeredReviewTools && codexReviewActions.has(name);
       const nativeSetupTool = nativeSetupTools.get(name);
       const pairingApproval = isCodex && name === CODEX_PAIRING_APPROVAL_TOOL.name;
       const schemaOnly = recoveryRead && !Object.hasOwn(raw, "arguments");
@@ -11777,7 +11801,7 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
         || typeof raw.pairingId !== "string" || typeof raw.deviceName !== "string")) {
         throw new RemoteMcpHostError("TRELIO_CODEX_INPUT_INVALID", "Для привязки нужны точные pairingId и deviceName из ответа Fippo.");
       }
-      if (recoveryRead || recoveryCall) {
+      if (recoveryRead || recoveryCall || reviewName) {
         if (typeof raw.name !== "string" || !/^[a-z][a-z0-9_]{0,119}$/u.test(raw.name)
           || reservedToolNames.has(raw.name) || nativeSetupTools.has(raw.name)
           || Object.keys(raw).some(key => key !== "name" && key !== "arguments")
@@ -11790,7 +11814,7 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
           diagnosticArguments = raw;
         }
       }
-      const exactLookup = recoveryRead || recoveryCall || Boolean(nativeSetupTool);
+      const exactLookup = recoveryRead || recoveryCall || Boolean(reviewName) || reviewAction || Boolean(nativeSetupTool);
       const execute = async (callSignal, listedTool, attempt = 0) => {
         let tool = listedTool;
         if (exactLookup || attempt > 0) {
@@ -11802,7 +11826,8 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
             const lookup = () => connection.listTools(callSignal, { toolNames: [name], readRecovery: recoveryRead });
             // A dropped schema request is safe to retry before dispatch.
             // Keep this retry around lookup only, never the ensuing write.
-            definitions = await (recoveryCall && standaloneReadRecovery ? retryCodexMcpRead(lookup, callSignal) : lookup());
+            definitions = await ((recoveryCall || reviewName || reviewAction) && standaloneReadRecovery
+              ? retryCodexMcpRead(lookup, callSignal) : lookup());
           } catch (error) {
             throwIfAborted(callSignal);
             const failure = codexCatalogTransportFailure(error);
@@ -11817,7 +11842,23 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
           let eligible;
           if (recoveryRead) {
             eligible = isServerApprovedRead(tool);
+          } else if (reviewAction) {
+            // Approval and grants belong to the native App. A stale button
+            // can never invoke a replacement model-facing implementation.
+            eligible = isAppOnlyCatalogTool(tool);
+          } else if (reviewName) {
+            // Check again even immediately after routing. The grant or the
+            // selected renderer may have changed between the two calls.
+            eligible = !isAppOnlyCatalogTool(tool) && codexReviewName(tool) === reviewName;
           } else if (recoveryCall) {
+            const card = offeredReviewTools && !isAppOnlyCatalogTool(tool) && codexReviewName(tool);
+            if (card) {
+              // No proof or work yet. Do not echo the payload, synthesize
+              // an approval or return App data from a non-UI wrapper.
+              diagnosticCode = "ROUTED";
+              return buildTextResult({ dispatched: false, nextCall: { toolName: card, reuseInput: true },
+                instruction: "Open the card via nextCall.toolName with the same name and arguments. If the native tool is now visible, use it directly instead. Nothing was submitted." });
+            }
             if (isAppOnlyCatalogTool(tool) || tool?._meta?.ui?.resourceUri) {
               // Codex binds App presentation and App actions to the native
               // definition. A generic invocation cannot provide that surface.
@@ -11835,6 +11876,7 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
             throw new RemoteMcpHostError("TRELIO_CODEX_TOOL_UNAVAILABLE", pairingApproval
               ? "Подтверждение устройства недоступно в актуальном каталоге Fippo."
               : nativeSetupTool ? "Мастер подключения недоступен в актуальном каталоге Fippo."
+                : reviewName || reviewAction ? "Карточка недоступна для выбранной операции Fippo."
                 : recoveryCall ? "Инструмент недоступен в актуальном каталоге Fippo."
                   : "Чтение недоступно в актуальном каталоге Fippo.");
           }
@@ -11903,6 +11945,12 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
           result = await resolveProposalPreview(result, raw, { ...previewContext, signal: callSignal });
         } else if (result?._meta?.["trelio/taskProposalPayload"]) {
           result = await addProposalPreviewRefs(result, { ...previewContext, toolName: name });
+        }
+        // Preserve the immutable, localized address in the saved result.
+        // Codex clients that use only the initial descriptor resolve its
+        // offline alias via resources/read. Neither route rewrites the seed.
+        if (reviewName && !result.isError) {
+          result = { ...result, _meta: withProposalResource(result._meta ?? {}, tool._meta.ui.resourceUri) };
         }
         // Observe the native envelope before client adaptation. This records
         // handoffs without dispatching them and retains reviewed text-only

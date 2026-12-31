@@ -92,7 +92,7 @@ async function createNativeCodexFixtureDirectory(executable, prefix, maxRetries)
  };
 }
 
-test("actual Codex reads, writes and verifies the task in the original turn after a startup catalogue timeout",
+test("actual Codex reads, writes and verifies the task and opens a card in the original turn after a startup catalogue timeout",
  { skip: !process.env.TRELIO_TEST_CODEX_CLI, timeout: 150_000 }, async t => {
   const executable = process.env.TRELIO_TEST_CODEX_CLI;
   assert.ok(path.isAbsolute(executable));
@@ -111,6 +111,14 @@ test("actual Codex reads, writes and verifies the task in the original turn afte
     descriptionText: "fixture-verified-result", userExplicitlyRequestedDescriptionUpdate: true } };
   const verification = { name: "get_task_sections", arguments: { ...task, sections: ["rich_description"] },
     expected: write.arguments.descriptionText };
+  // A frozen first list must also let Codex select an actual UI tool. The
+  // upstream only defines the operation when the runtime checks it by name.
+  const card = { name: "render_control_decision", arguments: { ...task, decision: "automation",
+    controlId: id, action: "Check the fixture reply", runAt: "2031-01-04T15:00:00+03:00", clientRequestId: "fixture-check" } };
+  const review = "show_change_proposal";
+  const cardResource = "ui://trelio/change-proposal/v20.html";
+  const seed = { operation: card.name, original: card.arguments, companySlug: task.companySlug,
+    clientRequestId: card.arguments.clientRequestId, grant: "fixture-iframe-only" };
   const reads = [
     { name: "get_task", arguments: task, expected: "fixture-task-before-write",
       result: { tasks: [{ locator: task, task: { title: "fixture-task-before-write" } }] } },
@@ -139,6 +147,9 @@ test("actual Codex reads, writes and verifies the task in the original turn afte
     'record("start");',
     'const fixtureReads = ' + JSON.stringify([...reads, verification]) + ';',
     'const fixtureWrite = ' + JSON.stringify(write) + ';',
+    'const card = ' + JSON.stringify(card) + ';',
+    'const seed = ' + JSON.stringify(seed) + ';',
+    'const cardResource = ' + JSON.stringify(cardResource) + ';',
     'const verification = ' + JSON.stringify(verification) + ';',
     'const taskResult = ' + JSON.stringify(taskResult) + ';',
     'const localTool = ' + JSON.stringify(localTool) + ';',
@@ -163,6 +174,15 @@ test("actual Codex reads, writes and verifies the task in the original turn afte
     '        }, { once: true }));',
     '      }',
     '      record("exact", toolNames, readRecovery);',
+    '      if (toolNames.includes(card.name)) {',
+    '        assert.equal(readRecovery, false);',
+    '        return [{ name: card.name, inputSchema: { type: "object" },',
+    '          _meta: { ui: { resourceUri: cardResource } } }];',
+    '      }',
+    '      if (toolNames.includes("change_app_action")) {',
+    '        return [{ name: "change_app_action", inputSchema: { type: "object" },',
+    '          _meta: { ui: { visibility: ["app"] } } }];',
+    '      }',
     '      if (toolNames.includes(fixtureWrite.name)) {',
     '        assert.equal(readRecovery, false);',
     '        return [{ name: fixtureWrite.name, inputSchema: { type: "object" }, annotations: { readOnlyHint: false } }];',
@@ -171,11 +191,24 @@ test("actual Codex reads, writes and verifies the task in the original turn afte
     '        name, inputSchema: { type: "object" }, _meta: { "trelio/readRecovery": 1 },',
     '        annotations: { readOnlyHint: true, destructiveHint: false } }));',
     '    },',
-    '    listResources: async () => ({ resources: [] }),',
+    '    listResources: async () => ({ resources: [{ name: "fippo-change-proposal", uri: cardResource }] }),',
+    '    async readResource(uri) {',
+    '      assert.equal(uri, cardResource); record("resource", uri);',
+    '      return { contents: [{ uri, mimeType: "text/html;profile=mcp-app", text: "<div>fixture-control</div>" }] };',
+    '    },',
     '    connect() { throw new Error("Unexpected OAuth"); },',
     '    async call(name, args) {',
     '      let result;',
-    '      if (name === fixtureWrite.name) {',
+    '      if (name === card.name) {',
+    '        assert.deepEqual(args, card.arguments);',
+    '        record("card", name, args);',
+    '        return { content: [{ type: "text", text: "fixture-review-pending" }],',
+    '          _meta: { "fippo/change": seed } };',
+    '      } else if (name === "change_app_action") {',
+    '        record("action", name, args);',
+    '        assert.equal(args.grant, seed.grant);',
+    '        result = args.action === "open" ? { state: "pending" } : { state: "answered", choice: args.draft };',
+    '      } else if (name === fixtureWrite.name) {',
     '        assert.deepEqual(args, fixtureWrite.arguments);',
     '        // A second dispatch fails even if the client lost the first receipt.',
     '        writeFileSync(taskResult, JSON.stringify({ locator: verification.arguments, description: args.descriptionText }), { flag: "wx" });',
@@ -204,8 +237,10 @@ test("actual Codex reads, writes and verifies the task in the original turn afte
     tool: "trelio_read", arguments: { name: read.name, arguments: read.arguments }, expected: read.expected,
   })), { tool: localTool, arguments: localArguments, expected: "fixture-local-accepted-material" },
   { tool: "trelio_call_tool", arguments: write, expected: "fixture-write-accepted" },
-  { tool: "trelio_read", arguments: { name: verification.name, arguments: verification.arguments }, expected: verification.expected }];
-  const absentNativeNames = [...reads, write, verification].map(({ name }) => name);
+  { tool: "trelio_read", arguments: { name: verification.name, arguments: verification.arguments }, expected: verification.expected },
+  { tool: "trelio_call_tool", arguments: card, expected: review },
+  { tool: review, arguments: card, expected: "fixture-review-pending" }];
+  const absentNativeNames = [...reads, write, verification, card].map(({ name }) => name);
   const searched = new Set();
   let step = 0, responseFailure;
   const server = http.createServer(async (req, res) => {
@@ -214,6 +249,7 @@ test("actual Codex reads, writes and verifies the task in the original turn afte
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
       const data = JSON.parse(Buffer.concat(chunks));
+      assert.doesNotMatch(JSON.stringify(data.input), /fixture-iframe-only/u);
       let item;
       if (step > 0) {
         const result = data.input.find(row => row.type === "function_call_output" && row.call_id === "fixture-call-" + (step - 1));
@@ -314,7 +350,7 @@ test("actual Codex reads, writes and verifies the task in the original turn afte
         // Emulate the human on the exact native prompt in the isolated chat.
         // A recovered write keeps Codex's approval and still uses one turn.
         const selected = steps[step - 1].tool;
-        assert.ok([localTool, "trelio_call_tool"].includes(selected));
+        assert.ok([localTool, "trelio_call_tool", review].includes(selected));
         assert.equal(message.params.threadId, fixtureThreadId);
         assert.equal(message.params.serverName, "trelio_runtime");
         assert.match(JSON.stringify(message.params), new RegExp(selected, "u"));
@@ -344,7 +380,7 @@ test("actual Codex reads, writes and verifies the task in the original turn afte
     const { thread } = await request("thread/start", { cwd: root, ephemeral: true, approvalPolicy: "on-request", sandbox: "read-only" });
     fixtureThreadId = thread.id;
     const { turn } = await request("turn/start", { threadId: thread.id,
-      input: [{ type: "text", text: "Read task 7, the fixture skill, registry and accepted Workspace in Trelio. Replace the exact task description with fixture-verified-result and read it back.", textElements: [] }] });
+      input: [{ type: "text", text: "Read task 7, the fixture skill, registry and accepted Workspace in Trelio. Replace the exact task description with fixture-verified-result and read it back. Show the control review card.", textElements: [] }] });
     const finished = await live(completed.promise);
     if (responseFailure) throw responseFailure;
     assert.equal(finished.threadId, thread.id);
@@ -354,10 +390,27 @@ test("actual Codex reads, writes and verifies the task in the original turn afte
       && message.params.turnId === turn.id && message.params.item.type === "agentMessage"
       && message.params.item.text === finalText));
     assert.equal(step, steps.length);
-    assert.deepEqual(approvals, [localTool, "trelio_call_tool"]);
+    assert.deepEqual(approvals, [localTool, "trelio_call_tool", "trelio_call_tool", review]);
     assert.deepEqual(JSON.parse(await fs.readFile(taskResult, "utf8")), {
       locator: verification.arguments, description: write.arguments.descriptionText,
     });
+    // Exercise the same App Server that owns the frozen chat. The native
+    // iframe reads its document and requests state outside the model turn.
+    const rendered = messages.find(message => message.method === "item/completed" && message.params.turnId === turn.id
+      && message.params.item.type === "mcpToolCall" && message.params.item.tool === review)?.params.item.result;
+    assert.deepEqual(rendered?._meta?.["fippo/change"], seed);
+    assert.equal(rendered._meta.ui.resourceUri, cardResource);
+    const scope = { server: "trelio_runtime", threadId: thread.id };
+    const uri = "ui://trelio/codex-review/v1/change-proposal.html";
+    const resource = await request("mcpServer/resource/read", { ...scope, uri });
+    assert.equal(resource.contents[0].uri, uri);
+    assert.equal(resource.contents[0].text, "<div>fixture-control</div>");
+    const open = { ...rendered._meta["fippo/change"], action: "open" };
+    const answer = { ...open, action: "apply", draft: { approved: false } };
+    const state = await request("mcpServer/tool/call", { ...scope, tool: "change_app_action", arguments: open });
+    assert.equal(state.structuredContent.state, "pending");
+    const receipt = await request("mcpServer/tool/call", { ...scope, tool: "change_app_action", arguments: answer });
+    assert.deepEqual(receipt.structuredContent, { state: "answered", choice: answer.draft });
     assert.deepEqual((await fs.readFile(mcpEvents, "utf8")).trim().split("\n").map(line => JSON.parse(line)), [
       ["start"], ["full"], ["timeout", "TRELIO_CODEX_CATALOG_TIMEOUT"],
       ...reads.flatMap(({ name, arguments: args }) => [
@@ -366,9 +419,12 @@ test("actual Codex reads, writes and verifies the task in the original turn afte
       ["exact", [write.name], false], ["prepare", "mcp__trelio__" + write.name], ["write", write.name, write.arguments],
       ["exact", [verification.name], true], ["prepare", "mcp__trelio__" + verification.name],
       ["read", verification.name, verification.arguments],
+      ["exact", [card.name], false], ["exact", [card.name], false],
+      ["prepare", "mcp__trelio__" + card.name], ["card", card.name, card.arguments],
+      ["resource", cardResource],
+      ...[open, answer].flatMap(args => [["exact", ["change_app_action"], false], ["action", "change_app_action", args]]),
     ]);
-    t.diagnostic(searched.size ? "Read, write and verification recovered through native tool search" :
-      "Read, write and verification recovered through native tool exposure");
+    t.diagnostic("Verified task, card resource and App decision via native " + (searched.size ? "tool search" : "tool exposure"));
   } catch (error) {
     t.diagnostic(stderr);
     t.diagnostic(await fs.readFile(mcpEvents, "utf8").catch(() => "No MCP events"));
