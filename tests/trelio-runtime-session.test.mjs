@@ -343,7 +343,11 @@ test("same-chat refresh tracks model and effort, serializes hooks and recovers a
   const sessions = new Map();
   const sessionBindings = new Map();
   const requests = [];
-  const expiry = new Date(Date.now() + 60_000).toISOString();
+  // Keep one fixed expiry for the whole chain, as on a bridge valid for the
+  // full server session TTL. These real hook processes can take over 30 s.
+  // A one-minute fixture then crosses the 30 s reuse cutoff and tests a
+  // first registration instead of recovery on the changed bridge binding.
+  const expiry = new Date(Date.now() + 24 * 60 * 60 * 1_000).toISOString();
   let loseRefreshResponse = false;
   let legacyServer = false;
   let replacementFailure = null;
