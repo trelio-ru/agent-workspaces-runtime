@@ -20,6 +20,7 @@ import { randomUUID, createHash, randomBytes } from "node:crypto";
 import { promisify } from "node:util";
 import { isDirectModuleInvocation, nodeChildEnvironment } from "./trelio-local-path.mjs";
 export { createDocumentHttpObserver, safeHttpFailure } from "./trelio-browser-http.mjs";
+export { requestSessionControl, readSessionStatus, waitForSessionChange } from "./trelio-session-control.mjs";
 
 // All persistent browser transports count the same original profile bytes.
 // JSON, compression and encryption affect encoding bounds, never this quota.

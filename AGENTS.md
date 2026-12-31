@@ -37,6 +37,10 @@ publication tooling также остаются вне этого публичн
 
 ## Общие правила
 
+- Для локального управления процессом используй [общий транспорт](docs/visual-browser.md#session-control).
+  Повторяй только наблюдение состояния той же сессии при потере связи до ответа.
+  Проверяй обрыв, частичный ответ, отказ, исходный срок и однократную отправку действия.
+
 
 - A full Git checkpoint at the chain limit keeps unchanged browser files
   reusable within the same scope and epoch. Test both checkpoint and key
