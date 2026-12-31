@@ -3089,7 +3089,13 @@ test("open and heartbeat complete while background retention is still stalled", 
 }, async (t) => {
   const temporaryDirectory = await mkdtemp(path.join(os.tmpdir(), "trelio-open-retention-"));
   const homeDirectory = path.join(temporaryDirectory, "home");
-  const environment = workspaceFixtureEnvironment(homeDirectory);
+  // Model the loader with two distinct versions. A source checkout defaults
+  // to 0.0.0 for both, masking a lost or swapped identity in the real worker.
+  const environment = {
+    ...workspaceFixtureEnvironment(homeDirectory),
+    TRELIO_PLUGIN_VERSION: "3.3.4",
+    TRELIO_HOST_RUNTIME_VERSION: "3.57.3",
+  };
   const configDirectory = resolveWorkspaceBridgeConfigDirectory({ environment, homeDirectory });
   const workspaceId = "41414141-4141-4141-8141-414141414141";
   const otherWorkspaceId = "42424242-4242-4242-8242-424242424242";
@@ -3103,6 +3109,7 @@ test("open and heartbeat complete while background retention is still stalled", 
     userProfileSnapshotJson: { compiledMarkdown: "# Pinned profile\n" } };
   let claims = 0;
   let stalledReads = 0;
+  let cleanupVersions;
   let markStalled;
   const cleanupStalled = new Promise((resolve) => { markStalled = resolve; });
   let heartbeats = 0;
@@ -3111,6 +3118,14 @@ test("open and heartbeat complete while background retention is still stalled", 
   const server = createServer((request, response) => {
     try {
       response.setHeader("content-type", "application/json");
+      // This routing request belongs only to the detached worker. Production
+      // checks compatibility here, before allowing the Workspace status read.
+      if (request.url === `/api/agent-workspaces/bridge-routing?workspaceId=${otherWorkspaceId}`) {
+        cleanupVersions = {
+          plugin: request.headers["x-trelio-agent-workspaces-version"],
+          runtime: request.headers["x-trelio-host-runtime-version"],
+        };
+      }
       if (respondToPlainTestBridgeRouting(request, response)) return;
       if (request.url === "/api/agent-workspaces/bridge-compatibility") {
         response.end(JSON.stringify(buildTestBridgeCompatibility(request))); return;
@@ -3186,6 +3201,10 @@ test("open and heartbeat complete while background retention is still stalled", 
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
   assert.equal(await pathExists(cleanupLockPath), false, "the detached fixture finished before teardown");
+  assert.deepEqual(cleanupVersions, {
+    plugin: environment.TRELIO_PLUGIN_VERSION,
+    runtime: environment.TRELIO_HOST_RUNTIME_VERSION,
+  });
   const state = JSON.parse(await readFile(cleanupStatePath, "utf8"));
   assert.equal(state.lastSuccessfulAtByOrigin[origin], undefined,
     "a failed Workspace read cannot publish the daily success marker");
@@ -10726,6 +10745,8 @@ test("skill host environment allowlist strips pre-runtime injection and ambient 
   const environment = sanitizeAgentSkillInheritedEnvironment({
     PATH: "/usr/bin:/bin",
     TRELIO_CONFIG_HOME: "/private/config",
+    TRELIO_PLUGIN_VERSION: "3.3.4",
+    TRELIO_HOST_RUNTIME_VERSION: "3.57.3",
     XDG_CACHE_HOME: "/private/cache",
     DISPLAY: ":1",
     WAYLAND_DISPLAY: "wayland-1",
@@ -10744,6 +10765,8 @@ test("skill host environment allowlist strips pre-runtime injection and ambient 
   });
 
   assert.equal(environment.TRELIO_CONFIG_HOME, "/private/config");
+  assert.equal(environment.TRELIO_PLUGIN_VERSION, undefined);
+  assert.equal(environment.TRELIO_HOST_RUNTIME_VERSION, undefined);
   assert.equal(environment.XDG_CACHE_HOME, "/private/cache");
   assert.equal(environment.DISPLAY, ":1");
   assert.equal(environment.WAYLAND_DISPLAY, "wayland-1");

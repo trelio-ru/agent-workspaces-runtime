@@ -21780,12 +21780,18 @@ export const scheduleAutomaticLocalCleanup = (origin) => {
     const environment = {
       ...sanitizeAgentSkillInheritedEnvironment(),
       ...workspaceBridgeClientEnvironment(),
+      // This signed worker starts the bridge directly, without the plugin
+      // loader. Pass the same two versions used by buildBridgeRequestHeaders
+      // or the first routing request reports 0.0.0 and fails compatibility.
+      // Keep these values local to this spawn, outside the skill environment.
+      TRELIO_PLUGIN_VERSION: getPluginVersion(),
+      TRELIO_HOST_RUNTIME_VERSION: getHostRuntimeVersion(),
       ...(process.env.TRELIO_WORKSPACE_DISABLE_KEYCHAIN === "1"
         ? { TRELIO_WORKSPACE_DISABLE_KEYCHAIN: "1" } : {}),
     };
     // Both unref and closed stdio are necessary: execFile must be able to
     // resolve as soon as the foreground bridge exits, before the next heartbeat.
-    // Only the signed module and the normalized origin cross the process boundary.
+    // The normalized origin is the only argument after the worker command.
     const worker = spawn(process.execPath, [
       BRIDGE_ENTRYPOINT_PATH, "automatic-cleanup-worker", normalizeOrigin(origin),
     ], {
