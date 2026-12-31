@@ -1894,6 +1894,9 @@ publication tooling также остаются вне этого публичн
   Explicit private exit DTO не переносится в Error/log и не принимает partial pipes.
   В [подписках](docs/agent-workspace-runtime.md#communication-subscriptions) отделяй
   источник от доставки. Команды `watch` выполняет host. Только проверенные
+  отказы адаптера могут добавить `sourceCode` в `watch list`. Проверяй
+  `stop` → сбой → `resume` → пустую страницу с прежним курсором.
+  Отдельно проверяй время попытки и последнего успеха. Только проверенные
   пакеты почты, Telegram и WhatsApp получают `monitor` и при фильтрации
   `read-reference`. Для WhatsApp используй связанный протокольный аккаунт
   и отдельный поток на JID. Пропускай недоступную версию только по точному

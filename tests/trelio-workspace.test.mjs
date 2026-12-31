@@ -10255,6 +10255,39 @@ test("subscription upgrades every native family on all three signed sources with
   }
 });
 
+test("WhatsApp subscriptions keep only a verified reason from a complete failed private read", async t => {
+  // Exercise admission and the real Node subprocess. The WhatsApp CLI sends
+  // refusals to stderr, which the normal private monitor must never return.
+  const root = await mkdtemp(path.join(os.tmpdir(), "trelio-wa-refusal-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const fixture = subscriptionFixture("whatsapp-web");
+  const original = fixture.dependencies.materialize;
+  fixture.dependencies.materialize = async args => ({ ...await original(args), runtimeDirectory: root });
+  const cli = path.join(root, fixture.pkg.entrypoint.path);
+  await mkdir(path.dirname(cli));
+  const code = "MONITOR_HISTORY_GAP";
+  const diagnostic = { contract: "trelio.skill-diagnostic/v1", code, category: "runtime",
+    operationKind: "write", operation: "skill_run", stage: "request", outcome: "unknown",
+    checks: [{ check: "SKILL_EXECUTION", result: "failed", code }], evidence: {},
+    versions: { skill: "1.0.0", host: null, platform: "darwin" },
+    recovery: { action: "read_status", retry: "forbidden", diagnosticComplete: true } };
+  const frame = JSON.stringify({ ok: false, code, diagnostic, message: "PRIVATE_BODY" });
+  const { run } = await fixture.run();
+  for (const [stderr, stdout, expected] of [
+    [frame, "", code], [frame, "PRIVATE_CONFLICT"], [frame.slice(0, -1), ""],
+    [JSON.stringify({ ok: false, code: "PRIVATE_TEXT", diagnostic }), ""],
+  ]) {
+    await writeFile(cli, "process.stderr.write(" + JSON.stringify(stderr) + ");process.stdout.write("
+      + JSON.stringify(stdout) + ");process.exitCode=1;");
+    await assert.rejects(run(["monitor", "--chat", "123@lid"]), error => {
+      assert.equal(error.message, "SUBSCRIPTION_READ_FAILED");
+      assert.equal(error.sourceCode, expected);
+      assert.doesNotMatch(JSON.stringify(error), /PRIVATE|@lid|diagnostic|stdout|stderr/u);
+      return true;
+    });
+  }
+});
+
 test("an older WhatsApp release with no declaration cannot start a background account session", async () => {
   const fixture = subscriptionFixture("whatsapp-web");
   fixture.pkg.files.pop();

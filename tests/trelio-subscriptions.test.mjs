@@ -344,7 +344,8 @@ for (const [skill, filter, previous] of [
       } else {
         if (verb === "start") await f.restart().start(fresh, saved.mode, filter);
         else await f.restart().resume(fresh, saved.id);
-        assert.deepEqual(await f.rows(), [{ ...saved, owner: fresh.owner }]);
+        assert.deepEqual(await f.rows(), [{ ...saved, owner: fresh.owner,
+          ...(verb === "resume" && { retryRequested: true }) }]);
       }
       assert.equal(f.baselines.length, 0);
       assert.equal(f.polls.length, 0);
@@ -1531,6 +1532,62 @@ function whatsAppScope() {
       protocol: "trelio-passive-messages/v1" })) }] };
   return { ...scope(), owner: subscriptionOwner(input, { userId: "u" }, "account") };
 }
+
+test("WhatsApp shows failed checks after stop and resumes from the same cursor on the next tick", async () => {
+  const { subscriptionSource } = await import("../host-runtime/scripts/trelio-subscription-sources.mjs");
+  const chatId = "123@lid", cursor = "wa1." + "b".repeat(64) + ".7";
+  const commands = [];
+  let offline = true;
+  const ctx = { ...whatsAppScope(), run: async () => ({
+    schemaVersion: 1, baselineOnly: true, nextCursor: cursor, stream: { kind: "chat", chatId },
+    events: [], hasMore: false, readState: { readReceiptsSent: false },
+  }) };
+  // The interactive reader stops here. A fresh service must use the saved
+  // position, even if an independent manual baseline would succeed.
+  const f = fixture({ source: subscriptionSource, authorize: ({ owner, runtimeSessionId }) => ({
+    owner, run: async args => {
+      commands.push([runtimeSessionId, args]);
+      if (offline) throw Object.assign(new Error("private message"), {
+        sourceCode: commands.length === 1 ? "PRIVATE_UNKNOWN" : "MONITOR_OFFLINE_MARKER_PENDING",
+      });
+      return { ...await ctx.run(), baselineOnly: false };
+    },
+  }) });
+  const first = await f.start(ctx, "continuous", { chatId }, 5);
+  await f.restart().drain();
+  assert.equal((await f.list(ctx))[0].sourceCode, undefined);
+  await f.restart().drain();
+  await f.restart().drain();
+  const [failed] = await f.list(ctx);
+  assert.equal(failed.status, "check_failed");
+  assert.equal(failed.issue, "source");
+  assert.equal(failed.sourceCode, "MONITOR_OFFLINE_MARKER_PENDING");
+  assert.equal(failed.lastAttemptAt, new Date(f.now).toISOString());
+  assert.equal(failed.lastCheckedAt, first.lastCheckedAt);
+  assert.doesNotMatch(JSON.stringify(failed), /PRIVATE|private message|wa1\.|@lid/u);
+  const fresh = { ...ctx, runtimeSessionId: randomUUID() };
+  f.now += 2 * minute;
+  const { subscription } = await f.restart().resume(fresh, first.id);
+  assert.equal(subscription.status, "retry_pending");
+  assert.equal(subscription.issue, "source");
+  assert.equal(subscription.lastCheckedAt, first.lastCheckedAt);
+  offline = false;
+  f.now += minute;
+  await f.restart().drainNow();
+  const [recovered] = await f.list(fresh);
+  assert.equal(recovered.status, "watching");
+  assert.equal(recovered.issue, null);
+  assert.equal(recovered.sourceCode, undefined);
+  assert.equal(recovered.lastCheckedAt, new Date(f.now).toISOString());
+  assert.deepEqual(commands.at(-1), [fresh.runtimeSessionId, ["monitor", "--chat", chatId, "--limit", "100", "--cursor", cursor]]);
+  assert.equal(f.adds.length, 0);
+  f.now += minute;
+  await f.restart().drainNow();
+  assert.equal(commands.length, 4);
+  f.now += minute;
+  await f.restart().drainNow();
+  assert.equal(commands.length, 5);
+});
 
 for (const kind of [TASK_SOURCE, "whatsapp-web"]) {
   test(kind + " shares one scheduled page across 100 chats joining on opposite sides of an event", async () => {

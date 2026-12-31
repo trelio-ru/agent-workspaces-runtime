@@ -60,7 +60,7 @@ import {
 } from "./trelio-workspace-directory.mjs";
 import { execFile, spawn } from "node:child_process";
 import { isTelegramExactRead, ProcessDiagnosticError, processDiagnosticCauseCode, SkillRunGuardError, SKILL_REFUSAL_MAX_BYTES,
-  grantedSkillExitError, skillExactReadExitError, skillRuntimeExitError, skillSetupExitError, skillOutputFailureCode } from "./trelio-process-diagnostics.mjs";
+  failedSkillFrame, grantedSkillExitError, skillExactReadExitError, skillRuntimeExitError, skillSetupExitError } from "./trelio-process-diagnostics.mjs";
 import { buildBridgeHttpErrorFrame } from "./trelio-bridge-http-diagnostics.mjs";
 import { isUtf8 } from "node:buffer";
 import crypto from "node:crypto";
@@ -9920,9 +9920,9 @@ export const runMaterializedAgentSkill = async options => {
     { waitMs: Math.max(1, Math.min(30000, options.timeoutMs ?? 60000)) });
 };
 
-// This capability never crosses an argv, RPC or JSON boundary. Only the
-// reviewed subscription source may read an exact reference in a private pipe.
-const SUBSCRIPTION_READ = Symbol("subscription read-reference");
+// Только внутренний адаптер подписок читает точную ссылку и получает код
+// отказа. Обычный private monitor сохраняет свой DTO без данных из stderr.
+const SUBSCRIPTION_READ = Symbol("subscription read");
 const runMaterializedAgentSkillUnqueued = async ({
   artifact,
   runtimeDirectory,
@@ -9947,8 +9947,9 @@ const runMaterializedAgentSkillUnqueued = async ({
   if (accountRemovalCapture && (!captureOutput || !executionContext.account
     || JSON.stringify(runtimeArguments) !== '["__trelio_account_remove"]' || !supportsSkillAccountRemoval(artifact)))
     throw new SkillAccountError('ACCOUNT_REMOVAL_UNSUPPORTED');
-  const referenceCapture = captureMode === SUBSCRIPTION_READ;
-  if (referenceCapture && (!captureOutput || !executionContext.account || runtimeArguments[0] !== 'read-reference')
+  const subscriptionCapture = captureMode === SUBSCRIPTION_READ;
+  const referenceCapture = subscriptionCapture && runtimeArguments[0] === 'read-reference';
+  if (subscriptionCapture && (!captureOutput || !executionContext.account)
     || !['monitor', 'account_removal', SUBSCRIPTION_READ].includes(captureMode)
     || typeof captureOutput !== 'boolean' || typeof captureExitCode !== 'boolean'
     || captureExitCode && !captureOutput
@@ -10057,6 +10058,15 @@ const runMaterializedAgentSkillUnqueued = async ({
         result = { stdout: error.stdout, stderr: error.stderr, exitCode: error.code };
       }
       const stdout = new TextDecoder('utf-8', { fatal: true }).decode(result.stdout);
+      // WhatsApp пишет один JSON отказа в stderr. Разбираем только целиком
+      // полученный ответ завершившегося процесса, до очистки буферов. Два
+      // непустых канала не позволяют однозначно выбрать причину. Из документа
+      // передаём лишь подтверждённый код, без полей сообщения и данных сессии.
+      if (subscriptionCapture && result.exitCode !== 0 && (!stdout || !result.stderr.length)) {
+        const frame = failedSkillFrame(stdout || result.stderr, artifact.skillId);
+        if (isCompleteSkillDiagnostic(frame?.diagnostic, frame?.code))
+          return { stdout, exitCode: result.exitCode, sourceCode: frame.code };
+      }
       return captureExitCode ? { stdout, exitCode: result.exitCode } : { stdout };
     } catch (error) {
       if (Buffer.isBuffer(error.stdout)) error.stdout.fill(0);
@@ -10494,17 +10504,19 @@ async function openSubscriptionJournal(origin) {
 const subscriptionReader = options => async runtimeArguments => {
   // The source constructs the entire command from a reviewed protocol. No
   // provider stdin, model-specified argv, inherited grant or browser fallback.
+  const failure = new Error("SUBSCRIPTION_READ_FAILED");
   try {
-    const { stdout, exitCode } = await runMaterializedAgentSkill({ ...options, runtimeArguments,
+    const { stdout, exitCode, sourceCode } = await runMaterializedAgentSkill({ ...options, runtimeArguments,
       // Wait for the existing account lock and the verified Python probe on
       // this same clock. A slow cold start must leave time for the read itself.
       // The signed lease and cancellation still win. Never replay a read here.
       timeoutMs: 180_000,
-      captureMode: runtimeArguments[0] === "read-reference" ? SUBSCRIPTION_READ : "monitor",
+      captureMode: SUBSCRIPTION_READ,
       captureOutput: true, captureExitCode: true });
     if (exitCode === 0) return JSON.parse(stdout);
+    if (sourceCode) failure.sourceCode = sourceCode;
   } catch { /* Never reflect a parse error containing private message text. */ }
-  throw new Error("SUBSCRIPTION_READ_FAILED");
+  throw failure;
 };
 
 // Подписка переживает смену релиза только внутри её исходной области доступа.
