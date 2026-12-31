@@ -362,6 +362,7 @@ jobs:
           node tests/trelio-browser-session.test.mjs
           node tests/trelio-browser-controller.test.mjs
           node tests/trelio-browser-http.test.mjs
+          node tests/trelio-session-control.test.mjs
           node tests/trelio-visual-store.test.mjs
           node tests/trelio-visual-auth.test.mjs
           node tests/trelio-browser-mail-auth.test.mjs
@@ -585,6 +586,10 @@ jobs:
       - name: Run Windows browser HTTP evidence regressions
         if: needs.ci-plan.outputs.profile == 'full'
         run: node tests/trelio-browser-http.test.mjs
+
+      - name: Run Windows session control regressions
+        if: needs.ci-plan.outputs.profile == 'full'
+        run: node tests/trelio-session-control.test.mjs
 
       - name: Run Windows browser bootstrap and npm discovery regressions
         if: needs.ci-plan.outputs.profile == 'full'
