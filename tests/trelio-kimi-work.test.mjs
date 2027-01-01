@@ -666,7 +666,7 @@ test("Kimi native search survives 120 seconds while unrelated calls keep their p
       return remoteMcpHttpRequest(request, {
         ...options,
         resolveEndpoint: async endpoint => {
-          assert.equal(endpoint, `${origin}/mcp`);
+          assert.equal(endpoint, "https://fippo.to/mcp");
           return { endpoint: new URL(`http://127.0.0.1:${server.address().port}/mcp`), address: "127.0.0.1", family: 4 };
         },
       });

@@ -2176,7 +2176,7 @@ export const remoteMcpHttpRequest = ({
       _meta: {
         ...payload.params?._meta,
         "io.modelcontextprotocol/protocolVersion": REMOTE_MCP_STATELESS_VERSION,
-        "io.modelcontextprotocol/clientInfo": { name: "Trelio trusted Remote MCP host", version: HOST_RUNTIME_VERSION },
+        "io.modelcontextprotocol/clientInfo": { name: "Fippo trusted Remote MCP host", version: HOST_RUNTIME_VERSION },
         "io.modelcontextprotocol/clientCapabilities": {},
       },
     },
@@ -2535,7 +2535,7 @@ export const createRemoteSession = async (
           protocolVersion: config.protocolVersion,
           capabilities: {},
           clientInfo: {
-            name: "Trelio trusted Remote MCP host",
+            name: "Fippo trusted Remote MCP host",
             version: HOST_RUNTIME_VERSION,
           },
         },
@@ -9801,12 +9801,12 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
     // Keep the existing MultiTool vault identity so earlier grants remain
     // usable for Workspaces. Only a browser consent can extend their scopes.
     const multiToolVaultScopes = ["mcp:read", "mcp:workspaces:read", "mcp:workspaces:write"];
-    let scopes, activeRoute, session, initializing, sequence = 0;
+    let scopes, session, initializing, sequence = 0;
     // Fippo binds the session ID to the exact bearer used at initialize.
     // Processes of the same native profile share a vault, not an MCP session.
     // Keep only a private comparison key between requests. Neither the bearer
     // nor its digest belongs in the public initialize result or diagnostics.
-    let sessionGrant, challenge;
+    let sessionGrant, challenge, incompleteConsent;
     const observeToken = token => oauthGrantObservation({ accessToken: token });
     const rememberChallenge = (token, requested) => {
       // Use only typed scope names from this fixed server. Its challenge
@@ -9829,8 +9829,8 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
     const fippoOnly = publicProfile?.id?.startsWith("fippo_");
     const legacyVault = fippoOnly ? null : nativeVault(true);
     const fippoVault = nativeVault(false);
-    const readScopes = async (signal, issuer) => {
-      if (scopes) return scopes;
+    const readScopes = async signal => {
+      const issuer = FIPPO_SERVICE_ORIGIN;
       const response = await readRemoteMcpOAuthMetadata(`${issuer}/.well-known/oauth-authorization-server`, {
         httpJson, signal, resolveEndpoint: resolveFixedTrelioEndpoint,
       });
@@ -9839,57 +9839,52 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
           || supported.some(scope => typeof scope !== "string" || !/^mcp:[a-z0-9:-]+$/u.test(scope))) {
         throw fail("TRELIO_HARNESS_OAUTH_METADATA_INVALID", "Fippo не предоставил актуальный каталог OAuth scopes.");
       }
-      return scopes = [...new Set(supported)].sort();
+      return [...new Set(supported)].sort();
     };
-    const grantIdentity = (resource) => ({ remoteMcp: { configFingerprint: crypto.createHash("sha256")
+    const grantIdentity = (resource, requested = scopes) => ({ remoteMcp: { configFingerprint: crypto.createHash("sha256")
       .update(JSON.stringify({ endpoint: resource, protocolVersion: PROTOCOL,
-        scopes: isMultiTool ? multiToolVaultScopes : scopes,
+        scopes: isMultiTool ? multiToolVaultScopes : requested,
         ...(publicProfile ? { nativeClient } : {}) })).digest("hex") } });
     const lookupIdentity = (resource) => isCodex
       ? { fixedCodexGrant: { clientId: publicProfile.id, resource,
         ...(resource === FIPPO_MCP_RESOURCE && { fippoId: fippoClientId(publicProfile.id) }) } } : grantIdentity(resource);
     const selectGrant = async (signal, onStage) => {
-      if (activeRoute) {
-        const { store, target } = activeRoute;
-        onStage?.("credential_store");
-        const current = await store.read(ORIGIN, target, { signal, onStage });
-        return { ...activeRoute, current };
-      }
       if (!isCodex && !scopes) {
         onStage?.("oauth_metadata");
-        // До чтения хранилища нужен общий каталог прав для отпечатка
-        // профиля. Он доступен на Fippo даже без DNS прежнего издателя.
-        await readScopes(signal, FIPPO_SERVICE_ORIGIN);
+        scopes = await readScopes(signal);
       }
       throwIfAborted(signal);
       onStage?.("credential_store");
-      const legacy = await legacyVault?.read(ORIGIN, lookupIdentity(TRELIO_LEGACY_MCP_RESOURCE), { signal, onStage });
+      // fippo-mcp-original-clients. Another chat may have completed the
+      // handoff since our last RPC. The destination cell is published only
+      // after consent and verification. Expiry of a published grant must
+      // never reactivate an older account or send its token to Fippo.
+      const options = { signal, onStage };
+      const current = await fippoVault.read(ORIGIN, lookupIdentity(FIPPO_MCP_RESOURCE), options);
+      if (current || !legacyVault) return { current, resource: FIPPO_MCP_RESOURCE };
       throwIfAborted(signal);
-      // A retained grant, even one that needs renewed consent, stays on its
-      // original audience. A fresh profile gets a separate OS credential cell.
-      const resource = legacy ? TRELIO_LEGACY_MCP_RESOURCE : FIPPO_MCP_RESOURCE;
-      const route = activeRoute ??= { resource, store: legacy ? legacyVault : fippoVault, target: lookupIdentity(resource) };
-      const current = route.resource === resource && legacy ? legacy
-        : await route.store.read(ORIGIN, route.target, { signal, onStage });
-      return { ...route, current };
+      const legacy = await legacyVault.read(ORIGIN, lookupIdentity(TRELIO_LEGACY_MCP_RESOURCE), options);
+      return { current: legacy, resource: legacy ? TRELIO_LEGACY_MCP_RESOURCE : FIPPO_MCP_RESOURCE };
     };
-    const config = (issuer = ORIGIN) => ({ schemaVersion: 3, endpoint: activeRoute.resource, protocolVersion: PROTOCOL,
+    const config = (resource, requested = scopes) => ({ schemaVersion: 3, endpoint: resource, protocolVersion: PROTOCOL,
       headers: Object.fromEntries(buildBridgeRequestHeaders(null)), authentication: {
-        type: "oauth2_pkce", scopes: scopes ?? [],
-        ...(activeRoute.resource === FIPPO_MCP_RESOURCE ? { clientIssuer: issuer } : {}),
+        type: "oauth2_pkce", scopes: requested ?? [],
+        ...(resource === FIPPO_MCP_RESOURCE ? { clientIssuer: FIPPO_SERVICE_ORIGIN } : {}),
       } });
     const credential = async (signal, onStage) => {
-      const { current } = await selectGrant(signal, onStage);
+      const { current, resource } = await selectGrant(signal, onStage);
       throwIfAborted(signal);
       if (!current || current.expiresAt <= Date.now()) throw fail(publicProfile?.authRequired ?? "TRELIO_HARNESS_AUTH_REQUIRED",
         "Подключите Fippo инструментом trelio_connect. Вход выполняется только в браузере.");
-      return current.accessToken;
+      // The bearer and destination travel together even if consent completes
+      // between initialize, a form response and the original command.
+      return { accessToken: current.accessToken, resource };
     };
     // This connection is pinned to Trelio's own MCP endpoint. The provider
     // transport defaults to a shorter limit, which would cut off native calls
     // before their Trelio budget expires. Forward the enclosing signal so
     // catalogue reads and session recovery still consume the original budget.
-    const requestTrelioMcp = async (request, signal, onCatalogPhase, onServerRequest) => {
+    const requestTrelioMcp = async (request, signal, onCatalogPhase, onServerRequest, candidate = false) => {
       try {
         return await httpRequest(request, { signal,
           resolveEndpoint: resolveFixedTrelioEndpoint,
@@ -9899,6 +9894,9 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
           ...(request.payload.method === "tools/list" ? { acceptCatalogGzip: true, onCatalogPhase } : {}),
           ...(onServerRequest ? { onServerRequest } : {}) });
       } catch (error) {
+        // A rejected probe is not a challenge against the working grant.
+        // Do not let it displace the original request for more permissions.
+        if (candidate) throw error;
         if (remoteMcpHttpStatuses.get(error) === 403) {
           // Fippo also returns 403 for an ACL refusal or a mismatched
           // session. Neither is evidence that browser consent would help.
@@ -9917,7 +9915,7 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
         throw error;
       }
     };
-    const rpcOnce = async (method, params, signal, accessToken, targetSession, onStage, requestClient) => {
+    const rpcOnce = async (method, params, signal, { accessToken, resource, candidate }, targetSession, onStage, requestClient) => {
       throwIfAborted(signal);
       if (method === "tools/list") onStage?.("catalog_headers");
       const canRelayForm = method === "tools/call" && DESKTOP_REVIEW_FORM_TOOLS.has(params?.name)
@@ -9948,14 +9946,14 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
             }
           }
           throwIfAborted(formSignal);
-          await requestTrelioMcp({ config: config(), credential: accessToken, sessionId,
+          await requestTrelioMcp({ config: config(resource), credential: accessToken, sessionId,
             payload: { jsonrpc: "2.0", id: message.id, ...reply } }, formSignal);
         } : null;
       try {
-        const response = await requestTrelioMcp({ config: config(), credential: accessToken,
-          sessionId: targetSession?.sessionId, payload: { jsonrpc: "2.0", id: ++sequence, method, ...(params ? { params } : {}) } }, signal, onStage, relayForm);
+        const response = await requestTrelioMcp({ config: config(resource), credential: accessToken,
+          sessionId: targetSession?.sessionId, payload: { jsonrpc: "2.0", id: ++sequence, method, ...(params ? { params } : {}) } }, signal, onStage, relayForm, candidate);
         const result = assertJsonRpcResult(response, method);
-        if (method === "tools/call" && result?.isError) {
+        if (!candidate && method === "tools/call" && result?.isError) {
           // Success-only output schemas remove structuredContent on error.
           // The server keeps its typed Bearer challenge in _meta in that case.
           const detail = result.structuredContent;
@@ -10024,8 +10022,8 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
         if (result?.protocolVersion !== PROTOCOL) throw fail("TRELIO_HARNESS_PROTOCOL_INVALID", "Fippo не согласовал MCP protocol.");
         const next = { sessionId: response.sessionId ?? null, instructions: result.instructions ?? "" };
         onStage?.("mcp_initialized");
-        await requestTrelioMcp({ config: config(), credential: token, sessionId: next.sessionId,
-          payload: { jsonrpc: "2.0", method: "notifications/initialized" } }, signal);
+        await requestTrelioMcp({ config: config(token.resource), credential: token.accessToken, sessionId: next.sessionId,
+          payload: { jsonrpc: "2.0", method: "notifications/initialized" } }, signal, undefined, undefined, token.candidate);
         return next;
       };
       const next = standaloneReadRecovery ? await runWithAbortDeadline({
@@ -10040,7 +10038,7 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
       // The vault read stays in its caller's private process scope. Only
       // readers of the same grant can share an in-flight negotiation.
       const token = snapshot ?? await credential(signal, onStage);
-      const grant = observeToken(token);
+      const grant = observeToken(token.accessToken);
       if (session && sessionGrant === grant) return session;
       let opening = initializing?.grant === grant ? initializing : null;
       if (opening) {
@@ -10077,75 +10075,99 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
       }
     };
 
-    const authorize = async ({ resource, store, target, current }, required, signal, onManualAuthorization, onAuthorizationReceived) => {
-      // The vault account key stays stable across the change. A pilot
-      // credential on the Fippo audience still renews at its original issuer.
-      const issuer = resource === FIPPO_MCP_RESOURCE && (!current || current.issuer === "https://fippo.to")
-        ? "https://fippo.to" : ORIGIN;
-      // A long-running chat may predate a newly published permission.
-      // Only fresh consent needs discovery. Other clients still key their
-      // saved vault entries by the original scope fingerprint.
-      if (isCodex) scopes = undefined;
-      await withOAuthTimeoutStage("metadata", () => readScopes(signal, issuer));
-      if (required.length) assertOAuthScopes(required, scopes, true);
-      const created = await connectOAuth(config(issuer), { signal, onManualAuthorization, onAuthorizationReceived,
+    const verifyScopes = async (snapshot, connected, required, signal) => {
+      if (!required.length) return;
+      // A handshake does not establish the additional permissions. Read
+      // them on the candidate session, never by replaying the rejected call.
+      const { result } = await rpcOnce("tools/call", { name: "get_my_context", arguments: {} },
+        signal, snapshot, connected);
+      const granted = result?.structuredContent?.scopes;
+      if (result?.isError || !Array.isArray(granted)) throw new RemoteMcpOAuthError("REMOTE_MCP_OAUTH_SCOPE_UNVERIFIED",
+        "Не удалось проверить права Fippo через get_my_context. Не повторяйте вход автоматически.");
+      assertOAuthScopes(required, granted, true);
+    };
+
+    const authorize = async (required, signal, onManualAuthorization, onAuthorizationReceived, discovered) => {
+      // Every interactive consent is a new Fippo grant, including renewals
+      // of the original resource and the early Fippo /mcp pilot. The old
+      // issuer remains relevant only for reading a grant that already exists.
+      // Do not change the working profile's fingerprint while the browser is open.
+      const requested = discovered ?? await withOAuthTimeoutStage("metadata", () => readScopes(signal));
+      if (required.length) assertOAuthScopes(required, requested, true);
+      const resource = FIPPO_MCP_RESOURCE;
+      const created = await connectOAuth(config(resource, requested), { signal, onManualAuthorization, onAuthorizationReceived,
         resolveEndpoint: resolveFixedTrelioEndpoint,
         clientName: publicProfile?.name ?? "Fippo – DeepSeek Harness", resource,
-        ...(resource === FIPPO_MCP_RESOURCE ? { resourceMetadataUrl: issuer === ORIGIN
-          ? FIPPO_MCP_METADATA_URL : "https://fippo.to/.well-known/oauth-protected-resource" } : {}),
-        // Keep the original ID even on the Fippo audience for existing
-        // grants. A retired/unknown ID never selects a different family.
-        ...(publicProfile?.id ? { publicClientId: issuer === "https://fippo.to"
-          && (!current || current.clientId === fippoClientId(publicProfile.id))
-          ? fippoClientId(publicProfile.id) : publicProfile.id } : {}),
+        resourceMetadataUrl: FIPPO_SERVICE_ORIGIN + "/.well-known/oauth-protected-resource",
+        ...(publicProfile?.id ? { publicClientId: fippoClientId(publicProfile.id) } : {}),
         maximumLifetimeSeconds: 365 * 24 * 60 * 60 });
       throwIfAborted(signal);
-      // The token endpoint has checked the requested set. Retaining that
-      // set in the protected cell prevents a second consent for the same
-      // rights after a server-side refusal. It never grants access locally.
-      await store.write(ORIGIN, grantIdentity(resource), { ...created, resource, requestedScopes: scopes });
-      const saved = await store.read(ORIGIN, target, { signal });
+      // Keep the candidate private to this attempt until both the token
+      // exchange and the live permission check succeed. A cancelled browser,
+      // timeout or partial grant leaves even a same-cell pilot usable.
+      const snapshot = { accessToken: created.accessToken, resource, candidate: true };
+      const connected = await openSession(signal, undefined, snapshot);
+      await verifyScopes(snapshot, connected, required, signal);
+      throwIfAborted(signal);
+      const identity = grantIdentity(resource, requested);
+      await fippoVault.write(ORIGIN, identity, { ...created, resource, requestedScopes: requested });
+      const saved = await fippoVault.read(ORIGIN, isCodex ? lookupIdentity(resource) : identity, { signal });
       if (!saved || saved.accessToken !== created.accessToken) throw fail("TRELIO_HARNESS_AUTH_STORE_FAILED", "OAuth не подтверждён системным хранилищем.");
-      return saved;
+      // Retire any in-flight old handshake without interrupting its callers.
+      // The old cell stays untouched for already installed older clients.
+      scopes = requested;
+      initializing = null;
+      session = connected;
+      sessionGrant = oauthGrantObservation(saved);
     };
 
     const establishConnection = (signal, reauthorize, onManualAuthorization, onAuthorizationReceived) => withPrivateProcessSession(async () => {
-      const route = await selectGrant(signal);
+      // Non-Codex profiles need discovery to locate their credential. Reuse
+      // that result if it was obtained by this call, not by a previous chat.
+      const hadCatalog = Boolean(scopes);
+      let route = await selectGrant(signal);
+      const discovered = hadCatalog ? undefined : scopes;
       throwIfAborted(signal);
       const valid = value => value?.expiresAt > Date.now();
       const pending = reauthorize ? challenge : null;
       const required = pending?.scopes ?? [];
       const rejected = pending?.grant ?? sessionGrant;
-      const requestConsent = (current) => authorize({ ...route, current }, required, signal, onManualAuthorization, onAuthorizationReceived);
-      let current = route.current;
-      if (reauthorize || !valid(current)) {
-        // Re-read inside the OS-wide account mutex. The rejected token
-        // may have changed before connect was invoked, or while this chat
-        // waited. A failed owner must not start a queue of browser prompts.
-        const observed = rejected ?? (valid(current) ? oauthGrantObservation(current) : null);
-        current = await withOAuthConsent(route.store.consentDirectory, signal, async joined => {
-          const latest = await route.store.read(ORIGIN, route.target, { signal });
+      if (reauthorize || !valid(route.current)) {
+        // All migrations and renewals target the same Fippo cell. Lock it
+        // even when this chat is still reading an original-domain grant.
+        const observed = rejected ?? (valid(route.current) ? oauthGrantObservation(route.current) : null);
+        route = await withOAuthConsent(fippoVault.consentDirectory, signal, async joined => {
+          const latest = await selectGrant(signal);
           throwIfAborted(signal);
-          if (valid(latest) && (!reauthorize || oauthGrantObservation(latest) !== observed
-            || (required.length && required.every(scope => latest.requestedScopes?.includes(scope))))) return latest;
+          if (valid(latest.current) && (!reauthorize || oauthGrantObservation(latest.current) !== observed
+            || (latest.current.issuer === FIPPO_SERVICE_ORIGIN && required.length
+              && required.every(scope => latest.current.requestedScopes?.includes(scope))))) return latest;
           if (joined) throw new RemoteMcpOAuthError("REMOTE_MCP_OAUTH_REJECTED",
             "Другой чат завершил вход без обновления доступа. Новое окно не открывалось.");
-          return requestConsent(latest);
+          // A partial consent must not replace the working grant just to
+          // suppress another prompt. Keep only the failed challenge identity
+          // in this process, and recheck the live rights on a repeat.
+          if (valid(latest.current) && incompleteConsent?.grant === observed && required.length
+            && required.every(scope => incompleteConsent.scopes.includes(scope))) return latest;
+          try {
+            await authorize(required, signal, onManualAuthorization, onAuthorizationReceived, discovered);
+            incompleteConsent = null;
+          } catch (error) {
+            if (error?.code === "REMOTE_MCP_OAUTH_SCOPE_MISMATCH") incompleteConsent = pending;
+            throw error;
+          }
+          return null;
         });
       }
-      // A successful negotiation alone says nothing about additional
-      // scopes. Check the exact new session via the read-only discovery tool.
-      // Never replay the challenged operation or expose the account payload.
-      session = null;
-      const connected = await initialize(signal, undefined, current.accessToken);
-      if (required.length) {
-        const { result } = await rpcOnce("tools/call", { name: "get_my_context", arguments: {} },
-          signal, current.accessToken, connected);
-        const granted = result?.structuredContent?.scopes;
-        if (result?.isError || !Array.isArray(granted)) throw new RemoteMcpOAuthError("REMOTE_MCP_OAUTH_SCOPE_UNVERIFIED",
-          "Не удалось проверить права Fippo через get_my_context. Не повторяйте вход автоматически.");
-        assertOAuthScopes(required, granted, true);
+      if (route) {
+        // An explicit connect on a saved grant is still a live check.
+        // A cached session alone cannot show that access is still valid.
+        session = null;
+        const snapshot = { accessToken: route.current.accessToken, resource: route.resource };
+        const connected = await initialize(signal, undefined, snapshot);
+        await verifyScopes(snapshot, connected, required, signal);
       }
+      if (challenge === pending) challenge = null;
       return { connected: true, protectedRead: "not_checked", saving: "not_checked" };
     }, signal);
     let attempt = null, closed = false;

@@ -383,8 +383,14 @@ for (const nativeClient of ["codex", "kimi-work", "multitool", "deepseek-harness
       await tokenGate;
       return { body: { token_type: "Bearer", access_token: "synthetic-private-token", expires_in: 3600 } };
     };
+    // Also exercise a real PKCE browser handoff with an installed profile.
+    // Only the old cell exists before the first callback and token exchange.
+    const original = { issuer: "https://trelio.ru", accessToken: "synthetic-legacy", expiresAt: Date.now() + 3600_000 };
     const connection = createHarnessConnection({ nativeClient, httpJson,
-      vault: { read: async () => stored, write: async (_origin, _identity, value) => { stored = value; writes++; } },
+      vault: {
+        read: async (_origin, key) => key.fixedCodexGrant?.resource === "https://trelio.ru/mcp" ? original : stored,
+        write: async (_origin, _identity, value) => { stored = value; writes++; },
+      },
       connectOAuth: (config, options) => connectRemoteMcpOAuth(config, { ...options, httpJson,
         openBrowserFn: async url => {
           opens++; authorization = new URL(url);
@@ -406,6 +412,7 @@ for (const nativeClient of ["codex", "kimi-work", "multitool", "deepseek-harness
       assert.equal(pending.authorizationUrl, authorization.href);
       assert.equal(authorization.origin, "https://fippo.to");
       assert.equal(authorization.searchParams.get("resource"), "https://fippo.to/mcp");
+      assert.doesNotMatch(authorization.href, /trelio/i);
       if (nativeClient === "multitool") {
         assert.deepEqual(authorization.searchParams.get("scope").split(" ").sort(),
           ["mcp:comments:create", "mcp:read", "mcp:secrets:checkout", "mcp:secrets:read", "mcp:secrets:write",

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import http from "node:http";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -521,6 +522,8 @@ test("Codex reports only the missing permission after consent and stops the loop
     });
   }
   assert.equal(stats.opens, 1);
+  assert.equal(stats.writes, 0, "a partial grant must never overwrite the working cell");
+  assert.equal((await client.call("get_meeting", {})).content[0].text, "ok");
 });
 
 test("Codex waiter cancellation leaves the owner's browser and vault write alone", async t => {
@@ -615,6 +618,7 @@ test("standalone and split Codex reuse the same saved grant without OAuth metada
   const vault = {
     read: async (origin, config) => {
       profiles.push({ origin, ...config.fixedCodexGrant });
+      if (config.fixedCodexGrant.resource === "https://fippo.to/mcp") return null;
       return { accessToken: "existing-fixture-grant", expiresAt: Date.now() + 60_000 };
     },
     write: () => assert.fail("switching registrations must not replace the grant"),
@@ -645,9 +649,11 @@ test("standalone and split Codex reuse the same saved grant without OAuth metada
   }
   assert.deepEqual(authorized, ["list_companies", "list_companies", "list_companies"]);
   assert.ok(profiles.length >= 2);
-  assert.equal(new Set(profiles.map(profile => JSON.stringify(profile))).size, 1);
-  assert.deepEqual(profiles[0], { origin: "https://trelio.ru", clientId: "trelio_agent_workspaces_v1",
-    resource: "https://trelio.ru/mcp" });
+  assert.deepEqual(profiles.slice(0, 2), [
+    { origin: "https://trelio.ru", clientId: "trelio_agent_workspaces_v1", resource: "https://fippo.to/mcp",
+      fippoId: "fippo_agent_workspaces_v1" },
+    { origin: "https://trelio.ru", clientId: "trelio_agent_workspaces_v1", resource: "https://trelio.ru/mcp" },
+  ]);
 });
 
 test("Codex recovers one exact ordinary write with native admission and never replays an unknown result", async t => {
@@ -2972,40 +2978,132 @@ test("clean Fippo registration exposes one catalog, preserves canonical calls, A
   await handler.close();
 });
 
+// Model the two OS cells with the resource key for Codex and the recorded
+// scope fingerprint for the other clients.
+// A second process must notice the change without a restart or business replay.
+for (const nativeClient of ["codex", "claude-code", "cursor", "antigravity", "generic", "deepseek-harness",
+  "kimi-work", "multitool", "mimo-desktop", "minimax-code"]) {
+  test(nativeClient + " keeps the original grant until Fippo consent is verified", async () => {
+    const old = "https://trelio.ru", fippo = "https://fippo.to";
+    const requested = ["mcp:read", "mcp:projects:manage"];
+    const byResource = new Map(), sessions = new Map();
+    let opens = 0, writes = 0, mode = "cancel";
+    const started = Promise.withResolvers(), finish = Promise.withResolvers();
+    const oldToken = { accessToken: "existing", issuer: old, expiresAt: Date.now() + 600_000 };
+    // Dynamic clients use DCR. The other clients must receive their exact
+    // new public registration, never the old ID or a different client family.
+    const fixed = { codex: "agent_workspaces", "claude-code": "agent_workspaces",
+      cursor: "cursor_local_agent_workspaces", antigravity: "antigravity_local_agent_workspaces",
+      "kimi-work": "kimi_work_agent_workspaces", multitool: "multitool_agent_workspaces",
+      "mimo-desktop": "mimo_desktop_agent_workspaces", "minimax-code": "minimax_code_agent_workspaces" }[nativeClient];
+    const create = () => createHarnessConnection({
+      nativeClient, vault: {
+        read: async (_origin, key) => byResource.get(key.fixedCodexGrant?.resource ?? key.remoteMcp.configFingerprint),
+        write: async (_origin, key, value) => {
+          assert.equal(value.resource, fippo + "/mcp");
+          writes++;
+          byResource.set(nativeClient === "codex" ? value.resource : key.remoteMcp.configFingerprint, value);
+        },
+      },
+      httpJson: async url => {
+        assert.equal(url, fippo + "/.well-known/oauth-authorization-server");
+        return { body: { issuer: fippo, scopes_supported: requested } };
+      },
+      connectOAuth: async (config, options) => {
+        opens++;
+        assert.equal(config.authentication.clientIssuer, fippo);
+        assert.equal(config.endpoint, fippo + "/mcp");
+        assert.equal(options.resource, config.endpoint);
+        assert.equal(options.resourceMetadataUrl, fippo + "/.well-known/oauth-protected-resource");
+        assert.equal(options.publicClientId, fixed && "fippo_" + fixed + "_v1");
+        if (mode === "cancel") throw new RemoteMcpOAuthError("REMOTE_MCP_OAUTH_CANCELLED", "cancelled");
+        started.resolve();
+        await finish.promise;
+        return { ...oldToken, issuer: fippo, clientId: options.publicClientId ?? "fippo_mcp_dynamic", accessToken: "new" };
+      },
+      httpRequest: async ({ config, payload, credential, sessionId }) => {
+        const fresh = credential === "new";
+        assert.equal(config.endpoint, (fresh ? fippo : old) + "/mcp");
+        if (payload.method === "initialize") {
+          const id = "session-" + sessions.size;
+          sessions.set(id, credential);
+          return retryFixtureResult(payload, id, { protocolVersion: "2025-03-26" });
+        }
+        assert.equal(sessions.get(sessionId), credential);
+        if (payload.params?.name === "plan_project_change") {
+          assert.equal(fresh, false, "no automatic replay");
+          return retryFixtureResult(payload, sessionId, { isError: true, structuredContent: {
+            code: "MCP_REAUTHORIZATION_REQUIRED", requestedScopes: requested } });
+        }
+        if (payload.params?.name === "get_my_context") {
+          assert.equal(writes, 0, "verify before making the new grant visible");
+          return retryFixtureResult(payload, sessionId, { structuredContent: { scopes: requested } });
+        }
+        return retryFixtureResult(payload, sessionId, { structuredContent: { fresh } });
+      },
+    });
+    const resource = old + "/mcp";
+    const fingerprint = createHash("sha256").update(JSON.stringify({ endpoint: resource,
+      protocolVersion: "2025-03-26", scopes: nativeClient === "multitool"
+        ? ["mcp:read", "mcp:workspaces:read", "mcp:workspaces:write"] : [...requested].sort(),
+      ...(nativeClient !== "deepseek-harness" && { nativeClient }) })).digest("hex");
+    byResource.set(nativeClient === "codex" ? resource : fingerprint, oldToken);
+    const owner = create(), reader = create();
+    const read = async client => (await client.call("list_companies", {})).structuredContent.fresh;
+    try {
+      assert.equal((await owner.call("plan_project_change", {})).isError, true);
+      await assert.rejects(owner.connect(undefined, true), { code: "REMOTE_MCP_OAUTH_CANCELLED" });
+      assert.equal(await read(owner), false);
+      mode = "approve";
+      const transition = owner.connect(undefined, true);
+      await started.promise;
+      try {
+        assert.equal(await read(reader), false);
+        assert.equal(await read(owner), false);
+        assert.equal(writes, 0);
+      } finally { finish.resolve(); }
+      assert.equal((await transition).connected, true);
+      assert.equal(await read(reader), true);
+      assert.equal(await read(owner), true);
+      assert.equal(opens, 2);
+      assert.equal(writes, 1);
+    } finally { finish.resolve(); await owner.close(); await reader.close(); }
+  });
+}
+
 for (const [resource, issuer] of [
   ["https://trelio.ru/mcp", "https://trelio.ru"],
   ["https://fippo.to/mcp", "https://trelio.ru"],
   ["https://fippo.to/mcp", "https://fippo.to"],
 ]) {
-  test(`Codex renews expired ${resource} at the original issuer ${issuer}`, async () => {
-    let saved = { resource, issuer, clientId: "trelio_agent_workspaces_v1", expiresAt: 0 };
+  test("Codex replaces an expired grant from " + issuer + " for " + resource + " only at Fippo", async () => {
+    const target = "https://fippo.to";
+    const cells = new Map([[resource, { resource, issuer, clientId: "trelio_agent_workspaces_v1", expiresAt: 0 }]]);
     const connection = createHarnessConnection({
       nativeClient: "codex",
       vault: {
-        read: async (_origin, target) => target.fixedCodexGrant.resource === resource ? saved : null,
-        write: async (_origin, _key, grant) => { saved = grant; },
+        read: async (_origin, key) => cells.get(key.fixedCodexGrant.resource),
+        write: async (_origin, _key, grant) => { cells.set(grant.resource, grant); },
       },
       httpJson: async url => {
-        assert.equal(url, issuer + "/.well-known/oauth-authorization-server");
-        return { body: { issuer, scopes_supported: ["mcp:read"] } };
+        assert.equal(url, target + "/.well-known/oauth-authorization-server");
+        return { body: { issuer: target, scopes_supported: ["mcp:read"] } };
       },
       connectOAuth: async (config, options) => {
-        assert.equal(config.endpoint, resource);
-        assert.equal(options.publicClientId, saved.clientId);
-        assert.equal(config.authentication.clientIssuer ?? "https://trelio.ru", issuer);
-        assert.equal(options.resourceMetadataUrl, resource === "https://trelio.ru/mcp" ? undefined
-          : "https://fippo.to/.well-known/oauth-protected-resource" + (issuer === "https://trelio.ru" ? "/mcp" : ""));
-        return { issuer, accessToken: "fixture-renewed", expiresAt: Date.now() + 60_000 };
+        assert.equal(config.endpoint, target + "/mcp");
+        assert.equal(options.publicClientId, "fippo_agent_workspaces_v1");
+        assert.equal(config.authentication.clientIssuer, target);
+        assert.equal(options.resourceMetadataUrl, target + "/.well-known/oauth-protected-resource");
+        return { issuer: target, accessToken: "fixture-renewed", expiresAt: Date.now() + 60_000 };
       },
       httpRequest: async ({ config, payload }) => {
-        assert.equal(config.endpoint, resource);
+        assert.equal(config.endpoint, target + "/mcp");
         return { message: { jsonrpc: "2.0", id: payload.id, result: { protocolVersion: "2025-03-26" } } };
       },
     });
     try {
       await connection.connect(new AbortController().signal, false);
-      assert.equal(saved.resource, resource);
-      assert.equal(saved.accessToken, "fixture-renewed");
+      assert.equal(cells.get(target + "/mcp").accessToken, "fixture-renewed");
     } finally { await connection.close(); }
   });
 }
