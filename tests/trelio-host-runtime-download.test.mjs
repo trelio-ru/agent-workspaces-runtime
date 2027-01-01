@@ -63,17 +63,19 @@ test("continuous slow download can outlive idle timeout without restarting", asy
   await withServer((_request, response) => {
     requests += 1;
     response.write("start");
+    // Частые записи оставляют время доставить байты на загруженном
+    // runner. Длительность потока и оба проверяемых лимита прежние.
     let chunks = 0;
     const timer = setInterval(() => {
       response.write(".");
-      if (++chunks === 8) response.end("end");
-    }, 70);
+      if (++chunks === 56) response.end("end");
+    }, 10);
     response.once("close", () => clearInterval(timer));
   }, async (url) => {
     const start = Date.now();
     const result = await downloadHostRuntimeResponse(url, policy);
     assert.ok(Date.now() - start > policy.requestTimeoutMs * 2);
-    assert.equal(result.bytes.toString(), "start........end");
+    assert.equal(result.bytes.toString(), "start" + ".".repeat(56) + "end");
     assert.equal(requests, 1);
   });
 });

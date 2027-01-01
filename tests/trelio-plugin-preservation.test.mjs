@@ -124,6 +124,15 @@ test("human hook diagnosis distinguishes missing, disabled, unreadable and chang
   }};
   const inspect=()=>inspectHumanCodexHookComponent(options);
   assert.equal((await inspect()).status,"missing");
+  // Native CLI omits a disabled component entirely once the cache is gone.
+  // Triangulate with the saved setting without reinstating the old installer.
+  const config = path.join(f.environment.CODEX_HOME, "config.toml");
+  const optedOut = '[plugins."' + f.requirement.pluginId + '"]\nenabled = false\n';
+  await fs.writeFile(config, optedOut);
+  assert.equal((await inspect()).status, "disabled");
+  assert.equal(await fs.readFile(config, "utf8"), optedOut);
+  await fs.writeFile(config, optedOut.replace("false", "true"));
+  assert.equal((await inspect()).status, "missing");
   installed=[{pluginId:f.requirement.pluginId,version:"0.1.0",installed:true,enabled:false}];
   assert.equal((await inspect()).status,"disabled");
   installed[0].enabled=true;assert.equal((await inspect()).status,"ready");
@@ -165,7 +174,7 @@ test("one human MCP lifetime preserves exact main and independent hook paths acr
   }finally{await preservation.close();}
 });
 
-test("missing human hooks produce their own first-review action without reinstalling main or restarting Codex",()=>{
+test("missing legacy hooks direct users to MCP without installation or automatic restart",()=>{
   const result=buildTrelioInstallationDiagnostic({clientKind:"codex",intent:"diagnostics",codexRouting:{status:"ready"},
     local:{platform:process.platform,node:{status:"ready"},git:{status:"ready"},connection:{status:"ready"},
       runtimeSessions:{status:"ready"},plugin:{status:"action_required",issues:["CODEX_HOOK_COMPONENT_REQUIRED"],
@@ -173,7 +182,8 @@ test("missing human hooks produce their own first-review action without reinstal
     workingFolder:{status:"ready"}});
   assert.deepEqual(result.requiredActions.map(action=>action.code),["REVIEW_CODEX_HOOK_COMPONENT"]);
   assert.equal(result.requiredActions[0].restartRequired,false);
-  assert.match(result.requiredActions[0].nextStep,/codex plugin add trelio-agent-workspaces-hooks@trelio-plugins/);
+  assert.match(result.requiredActions[0].nextStep,/bridge codex install/);
+  assert.doesNotMatch(result.requiredActions[0].nextStep,/codex plugin|marketplace/);
   assert.equal(result.local.plugin.hooks.component.status,"missing");
 });
 const waitUntil = async (predicate) => {

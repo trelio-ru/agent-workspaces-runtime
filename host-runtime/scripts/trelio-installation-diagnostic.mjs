@@ -138,21 +138,16 @@ const requireEnum = (value, allowed, fieldName) => {
 
 /**
  * These are native-client recovery instructions, never a runtime repair action.
- * Unified MCP is registered directly in Codex. Even if files from an earlier
- * plugin installation exist on disk, a plugin toggle does not own this route.
- * On other routes the client must confirm its plugin actually owns the
- * connection before suggesting a toggle. A separate stdio process cannot
- * observe the owning chat or perform its config reload. Leave recovery
+ * Neither the old cache nor a plugin switch owns the direct connection.
+ * Only the existing client can reload the live stdio channel. Leave recovery
  * conditional on client evidence unless an exact action requires a restart.
  * Archive is excluded entirely: it can delete a chat's associated automation.
  */
-const buildCodexMcpRecoveryInspection = ({ restartRequired, codexMcpRuntime, codexMcpUnified = false }) => ({
+const buildCodexMcpRecoveryInspection = ({ restartRequired, codexMcpRuntime }) => ({
   state: "client_preflight_required",
   connectionRetried: false,
   restartRequired,
-  userOptions: restartRequired || codexMcpUnified
-    ? ["fully_quit_and_reopen_application"]
-    : ["toggle_trelio_plugin", "fully_quit_and_reopen_application"],
+  userOptions: ["fully_quit_and_reopen_application"],
   archiveRecoveryAllowed: false,
   appliesTo: "observed_client_tool_exposure_gap_or_failed_mcp_connection",
   evidence: {
@@ -164,7 +159,7 @@ const buildCodexMcpRecoveryInspection = ({ restartRequired, codexMcpRuntime, cod
     instructions: [
       codexMcpRuntime
         ? "Проверь доступные маршруты текущего хода: direct и Code Mode. Если один не показывает инструмент, проверь другой, когда он есть. При доступном инструменте выполни обычное чтение. Если его нет, перед восстановлением MCP используй trelio_read для поддерживаемого чтения, когда этот маршрут доступен. Разбери точный ACL/OAuth/runtime-отказ по коду."
-        : "Сначала проверь реально доступную direct schema текущего хода. Отсутствие только в ALL_TOOLS не является отсутствием инструмента. Если direct schema отсутствует даже при server ready, предложи восстановление выдачи tools; не приписывай серверу тайм-аут и не требуй ещё один doctor. Наличие schema ведёт к обычному direct read; его ACL/OAuth/hook-отказ разбирается по точному коду, а не через toggle.",
+        : "Сначала проверь реально доступную direct schema текущего хода. Отсутствие только в ALL_TOOLS не является отсутствием инструмента. Если direct schema отсутствует даже при server ready, предложи восстановление выдачи tools; не приписывай серверу тайм-аут и не требуй ещё один doctor. Наличие schema ведёт к обычному direct read; его ACL/OAuth/hook-отказ разбирается по точному коду.",
       "Предлагай варианты восстановления только после наблюдения из списка evidence.accepted. Успешное чтение завершает эту ветку. Если нужная операция ещё не поддерживается загруженным runtime, проверь опубликованную подписанную версию. Ошибка валидации операции и тайм-аут публичной проверки сами по себе не подтверждают сбой MCP. Отдельный обязательный restart выполняется на этапе, указанном в requiredAction.",
     ].join(" "),
   },
@@ -175,20 +170,12 @@ const buildCodexMcpRecoveryInspection = ({ restartRequired, codexMcpRuntime, cod
     availability: "not_checked",
     instructions: "Только через доступный штатный API текущего owner. Новый codex app-server не обновляет подключение старого процесса; private IPC, правка приложения и повторный OAuth ради reload запрещены.",
   },
-  ...(!codexMcpUnified && { sameThreadFallback: {
-    method: "toggle_trelio_plugin",
-    state: restartRequired ? "not_applicable" : "requires_client_evidence",
-    automatic: false,
-    ...(!restartRequired && {
-      instructions: "Предлагай выключить и снова включить сам плагин Fippo Agent Workspaces только после наблюдения из evidence.accepted и подтверждения, что текущее MCP-подключение предоставляет включённый плагин с доступным переключателем. Вернись в тот же чат. Не подменяй этот шаг правкой config, переустановкой плагина или изменением OAuth, pairing либо hook trust.",
-    }),
-  } }),
   restartAlternative: {
     method: "fully_quit_and_reopen_application",
     state: restartRequired ? "follow_required_action" : "requires_client_evidence",
     automatic: false,
     instructions: [
-      "Предлагай полный выход, если его требует requiredAction, либо после наблюдения из evidence.accepted, когда штатный reload и применимый переключатель недоступны или не помогли.",
+      "Предлагай полный выход, если его требует requiredAction, либо после наблюдения из evidence.accepted, когда штатный reload недоступен или не помог.",
       "На Mac нажми правой кнопкой на значок ChatGPT в Dock и выбери «Завершить». На Windows открой меню значка рядом с часами и выбери «Выход». После запуска попроси написать «Продолжай» в том же чате.",
       "Закрытие окна или создание нового чата в прежнем процессе не являются полным выходом. Не повторяй уже выполненный restart без нового evidence и не завершай процессы автоматически.",
     ].join(" "),
@@ -226,12 +213,8 @@ const buildClientInspection = (clientKind, intent, requiredActions, codexMcpRunt
           instructions: "Сопоставь текущий чат и call_id с владеющим App Server, его версией, effective config и hook events. Версия CLI из PATH и новый дочерний codex.exe не доказывают версию/перезапуск owner. Имя dispatch из журнала не является tool_name hook; не выводи ошибку matcher из их различия. Если клиент не раскрывает эти сведения, сохрани unknown, без изменения trust/config/OAuth.",
         } }),
         ...(intent === "diagnostics" ? { mcpRecovery: buildCodexMcpRecoveryInspection({
-          restartRequired: requiresClientRestart(requiredActions), codexMcpRuntime, codexMcpUnified,
+          restartRequired: requiresClientRestart(requiredActions), codexMcpRuntime,
         }) } : {}),
-        ...(!codexMcpUnified && { pluginInventory: {
-          command: "codex plugin list --json",
-          proves: ["installed_plugin_version", "plugin_enabled_state"],
-        } }),
         mcpInventory: {
           command: "codex mcp list --json",
           proves: ["remote_mcp_registration", "local_mcp_registration"],
@@ -297,9 +280,10 @@ const buildPluginAction = (local) => local.plugin?.installation === "claude_mcp"
   authority: "claude_user_settings",
   nextStep: "Проверь прямую регистрацию MCP для Claude Code Local. Для восстановления или миграции регистрации используй bridge claude install и открой новую локальную сессию.",
 } : ({
-  code: "REPAIR_LOADED_PLUGIN_SHELL",
+  code: "REVIEW_MCP_BOOTSTRAP",
   reasonCode: "TRELIO_LOADED_PLUGIN_INCONSISTENT",
-  authority: "plugin_manager",
+  authority: "native_mcp_configuration",
+  nextStep: "Возьми актуальную инструкцию подключения MCP для своего приложения в Fippo. Сохрани настройки профиля, OAuth, pairing и доверие.",
   loadedVersion: local.plugin?.loadedVersion ?? null,
   issues: Array.isArray(local.plugin?.issues) ? local.plugin.issues : [],
   preserves: ["oauth", "bridge_pairing", "runtime_sessions"],
@@ -464,15 +448,11 @@ const buildLocalRequiredActions = (local) => {
   const component = local.plugin?.hooks?.component;
   if (component && component.status !== "ready") actions.push({
     code: "REVIEW_CODEX_HOOK_COMPONENT",
-    authority: "plugin_manager_and_native_human_review",
+    authority: "native_mcp_configuration",
     pluginId: component.pluginId,
     status: component.status,
     restartRequired: false,
-    nextStep: component.status === "missing"
-      ? "Установите отдельный компонент командой codex plugin add trelio-agent-workspaces-hooks@trelio-plugins --json и один раз просмотрите его hooks в Codex. Старое одобрение не переносится. Вернитесь в этот же чат и повторите защищённое чтение. Обновления основного плагина не меняют этот компонент."
-      : component.status === "disabled"
-        ? "Компонент Trelio Agent Workspaces Hooks отключён. Сохраните решение пользователя; включение и одобрение выполняются им в настройках Codex. Не переустанавливайте основной плагин и не переносите trust."
-        : "Не подтверждены exact версия или файлы Trelio Agent Workspaces Hooks. Сохраните status и проверьте компонент штатным менеджером Codex; не копируйте trust, не перезаписывайте изменённые файлы и не повторяйте установку вслепую.",
+    nextStep: "Сохрани решение пользователя по прежним hooks и их доверие. Для подключения возьми актуальный запрос Fippo для Codex и выполни bridge codex install через проверенный загрузчик MCP. Проверь защищённое чтение в том же чате.",
   });
   if (!["ready", "not_applicable"].includes(local.plugin?.status)
     && (!component || local.plugin.issues?.some(code => code !== "CODEX_HOOK_COMPONENT_REQUIRED"))) actions.push(buildPluginAction(local));

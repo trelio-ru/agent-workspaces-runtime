@@ -5361,19 +5361,15 @@ test("Codex recovery keeps plugin toggle and full exit conditional on client evi
   assert.equal(recovery.preferred.owner, "existing_codex_app_server");
   assert.equal(recovery.preferred.scope, "loaded_threads");
   assert.equal(recovery.restartRequired, false);
-  assert.deepEqual(recovery.userOptions, ["toggle_trelio_plugin", "fully_quit_and_reopen_application"]);
+  assert.deepEqual(recovery.userOptions, ["fully_quit_and_reopen_application"]);
   assert.equal(recovery.archiveRecoveryAllowed, false);
   assert.equal(recovery.appliesTo, "observed_client_tool_exposure_gap_or_failed_mcp_connection");
   assert.equal(recovery.evidence.state, "not_checked");
   assert.deepEqual(recovery.evidence.accepted, ["direct_schema_absent_in_current_turn", "diagnosed_stale_or_failed_mcp_connection"]);
   assert.ok(recovery.evidence.insufficient.includes("empty_nested_ALL_TOOLS"));
   assert.match(recovery.evidence.instructions, /даже при server ready/u);
-  const fallback = recovery.sameThreadFallback;
-  assert.equal(fallback.method, "toggle_trelio_plugin");
-  assert.equal(fallback.state, "requires_client_evidence");
-  assert.equal(fallback.automatic, false);
-  assert.match(fallback.instructions, /сам плагин Fippo Agent Workspaces/u);
-  assert.match(fallback.instructions, /текущее MCP-подключение предоставляет включённый плагин/u);
+  assert.equal(recovery.sameThreadFallback, undefined);
+  assert.doesNotMatch(JSON.stringify(recovery), /toggle_trelio_plugin|codex plugin add/u);
   assert.equal(recovery.restartAlternative.method, "fully_quit_and_reopen_application");
   assert.equal(recovery.restartAlternative.state, "requires_client_evidence");
   assert.equal(recovery.restartAlternative.automatic, false);
@@ -5496,7 +5492,7 @@ test("missing direct routing is diagnosed from the real config and offered as a 
     assert.equal(action.plan.restartRequired, true);
     assert.equal(payload.clientInspection.mcpRecovery.restartRequired, true);
     assert.deepEqual(payload.clientInspection.mcpRecovery.userOptions, ["fully_quit_and_reopen_application"]);
-    assert.equal(payload.clientInspection.mcpRecovery.sameThreadFallback.state, "not_applicable",
+    assert.equal(payload.clientInspection.mcpRecovery.sameThreadFallback, undefined,
       "A plugin toggle cannot replace the required process restart after a routing repair.");
     assert.equal(payload.clientInspection.mcpRecovery.restartAlternative.state, "follow_required_action");
     assert.match(action.plan.verification, /вернитесь в этот же чат/u);
@@ -6265,7 +6261,7 @@ test("installation diagnostic preserves exact prerequisite repair plans", async 
   assert.deepEqual(payload.requiredActions.map(({ code }) => code), [
     "INSTALL_NODE_RUNTIME",
     "INSTALL_STANDALONE_GIT",
-    "REPAIR_LOADED_PLUGIN_SHELL",
+    "REVIEW_MCP_BOOTSTRAP",
   ]);
   assert.deepEqual(
     payload.requiredActions[1].installationPlan,

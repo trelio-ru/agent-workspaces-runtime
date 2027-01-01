@@ -322,11 +322,11 @@ test("bridge doctor exposes machine-readable local prerequisite status", async (
   assert.deepEqual(report.readVerification.nextCall, { toolName: "list_companies", arguments: {} });
   assert.equal(report.clientRecoveryByKind.clientKind, "not_checked");
   const recovery = report.clientRecoveryByKind.codex;
-  assert.deepEqual(recovery.userOptions, ["toggle_trelio_plugin", "fully_quit_and_reopen_application"]);
+  assert.deepEqual(recovery.userOptions, ["fully_quit_and_reopen_application"]);
   assert.ok(recovery.evidence.accepted.includes("direct_schema_absent_in_current_turn"));
   assert.equal(recovery.connectionRetried, false);
   assert.equal(recovery.archiveRecoveryAllowed, false);
-  assert.equal(recovery.sameThreadFallback.automatic, false);
+  assert.equal(recovery.sameThreadFallback, undefined);
   assert.ok(recovery.verification.checks.includes("safe_direct_read_in_target_thread"));
   assert.equal(report.connectionRecovery.clientInspection, "clientRecoveryByKind");
   assert.equal(report.node.status, "ready");

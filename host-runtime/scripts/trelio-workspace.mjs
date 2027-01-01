@@ -4544,7 +4544,15 @@ export const inspectHumanCodexHookComponent = async ({ pluginDirectory = LOADED_
   } catch { return { ...result, status: "not_checked" }; }
   if (!Array.isArray(listing?.installed)) return { ...result, status: "not_checked" };
   const matches = listing.installed.filter(row => row.pluginId === selected.pluginId);
-  if (matches.length === 0) return { ...result, status: "missing" };
+  if (matches.length === 0) {
+    // При очистке кэша Codex убирает строку из plugin list, сохраняя
+    // явный отказ в профиле. Только для отсутствующей строки уточняем
+    // состояние. Чтение не включает компонент и не меняет доверие.
+    try {
+      const enabled = await readCodexPluginEnablement({ pluginId: selected.pluginId, environment });
+      return { ...result, status: enabled === false ? "disabled" : "missing" };
+    } catch { return { ...result, status: "not_checked" }; }
+  }
   if (matches.length !== 1 || matches[0].installed !== true) return { ...result, status: "not_checked" };
   if (matches[0].enabled !== true) return { ...result, status: "disabled" };
   if (matches[0].version !== expected.version) return { ...result, status: "version_mismatch" };

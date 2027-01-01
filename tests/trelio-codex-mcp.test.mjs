@@ -2127,7 +2127,7 @@ test("new Codex diagnostics offer a real MCP read without probing anonymous HTTP
   assert.deepEqual(report.clientInspection.toolExposure.checks, ["tool_available_on_current_route", "safe_read_result"]);
   const recovery = report.clientInspection.mcpRecovery;
   assert.match(recovery.evidence.instructions, /direct и Code Mode/u);
-  assert.equal(recovery.sameThreadFallback.state, "requires_client_evidence");
+  assert.equal(recovery.sameThreadFallback, undefined);
   assert.equal(recovery.restartAlternative.state, "requires_client_evidence");
   assert.equal(report.liveVerification.hook.state, "not_applicable");
   assert.equal(report.clientInspection.hookDispatch, undefined);
@@ -2278,7 +2278,7 @@ test("legacy routing and public service deadlines preserve confirmed local diagn
   assert.equal(report.liveVerification.read.nextCall, null);
   const recovery = report.clientInspection.mcpRecovery;
   assert.equal(recovery.evidence.state, "not_checked");
-  assert.equal(recovery.sameThreadFallback.state, "requires_client_evidence");
+  assert.equal(recovery.sameThreadFallback, undefined);
   assert.equal(recovery.restartAlternative.state, "requires_client_evidence");
   waitingHookConfig.resolve({ status: "ready" });
   await new Promise(resolve => setImmediate(resolve));
