@@ -40,7 +40,7 @@ import { resolveVisualWorkerNode } from './trelio-visual-node.mjs';
 import { syncRunCodexConversationTitle, resolveCodexExecutable, buildCodexEnvironment, readCodexNavigationThreadId, buildDeepseekDesktopClientBundle } from "./trelio-codex-conversation.mjs";
 import {
   FIPPO_RUNTIME_SERVER, FIPPO_RUNTIME_PROFILE, CODEX_RUNTIME_LOCAL_SERVER, CODEX_RUNTIME_REMOTE_SERVER, CODEX_RUNTIME_UNIFIED_PROFILE,
-  CODEX_APP_HISTORY_ENV, configureCodexStandaloneMcp, diagnoseCodexStandaloneMcp, resolveCodexConfigPath,
+  CODEX_APP_HISTORY_ENV, isPreviousCodexLoader, configureCodexStandaloneMcp, diagnoseCodexStandaloneMcp, resolveCodexConfigPath,
   readCodexPluginEnablement,
 } from "./trelio-codex-routing.mjs";
 import { createFinishRecoveryMarker, hasFinishRecoveryMarker, reusableFinishHandoff } from "./trelio-workspace-finish-recovery.mjs";
@@ -4574,11 +4574,12 @@ export const startHumanCodexPluginPreservation = (options = {}) => {
     // A direct launcher has no plugin cache entry. Only the actual unified
     // stdio lane can migrate it. Already-hidden aliases must stay read-only
     // even if a later uninstall or a rollback leaves an old process running.
-    if (!entry && options.codexProfile === CODEX_RUNTIME_UNIFIED_PROFILE && !environment[CODEX_APP_HISTORY_ENV]) {
+    if (!entry && [CODEX_RUNTIME_UNIFIED_PROFILE, FIPPO_RUNTIME_PROFILE].includes(options.codexProfile)
+      && !environment[CODEX_APP_HISTORY_ENV]) {
       try {
         await migrateLoadedCodexStandalone({ ...options, environment, signal: migrationAbort.signal });
       } catch {
-        if (!closed) process.stderr.write("Fippo: переход на новое имя MCP отложен. Действующее подключение сохранено.\n");
+        if (!closed) process.stderr.write("Fippo: обновление подключения MCP отложено. Действующее подключение сохранено.\n");
       }
       return entry;
     }
@@ -21778,12 +21779,17 @@ const codexMigrationDisabled = environment =>
 // of direct launchers forward the MCP argv verbatim. Reuse the installed
 // wrapper (or the original four-file loader) without fetching another one,
 // moving the OAuth store, scanning other profiles or restarting this chat.
-const migrateLoadedCodexStandalone = async ({ environment, signal, configDirectory = installDirectory() }) => {
+const migrateLoadedCodexStandalone = async ({ environment, signal, codexProfile, configDirectory = installDirectory() }) => {
   if (codexMigrationDisabled(environment)) return;
   const directory = await loadedCodexStandaloneShell(environment.TRELIO_PLUGIN_ROOT, configDirectory);
   if (!directory) return;
   const branded = environment.FIPPO_MCP_NAMES === "1";
   const loaderPath = path.join(directory, "scripts", branded ? "fippo.mjs" : MCP_BOOTSTRAP_FILES[0]);
+  // Уже подключённый Fippo получает исправления самого загрузчика
+  // из подписанного пакета после initialize. Новые и сторонние версии
+  // не требуют ни блокировки, ни повторного чтения файлов при каждом старте.
+  const refresh = codexProfile === FIPPO_RUNTIME_PROFILE;
+  if (refresh && !isPreviousCodexLoader(loaderPath)) return;
   const { withMirrorRetentionLock } = await import("./trelio-mirror-retention.mjs");
   return withMirrorRetentionLock(path.dirname(codexStandaloneShells(configDirectory)), async () => {
     // A directory with the right name can contain a local edit or a partial
@@ -21791,6 +21797,15 @@ const migrateLoadedCodexStandalone = async ({ environment, signal, configDirecto
     // current TOML separately and fences its exact bytes through rename.
     const files = await readStandaloneShell(directory, branded);
     if (standaloneShellDigest(files) !== path.basename(directory)) return;
+    if (refresh) {
+      // Прежний процесс продолжает работать на своём неизменном пути.
+      // Сохраняем имя входа, профиль и OAuth. Новый путь публикуем в TOML
+      // только после сверки всего комплекта и повторной проверки файла.
+      const updated = await publishStandaloneShell({ files: await readMcpBootstrap(), configDirectory, branded,
+        expectedDigest: branded ? codexBootstrapDigest : "355010ac93af645a8a4c8854a76d73edf75c4d5a8188fe75e503518f2efa578e" });
+      return configureCodexStandaloneMcp({ configPath: resolveCodexConfigPath({ environment }),
+        nodePath: process.execPath, loaderPath: updated, loadedLauncher: loaderPath, signal });
+    }
     return configureCodexStandaloneMcp({
       configPath: resolveCodexConfigPath({ environment }), nodePath: process.execPath, loaderPath,
       onlyIfLegacyStandalone: true, signal,

@@ -203,6 +203,22 @@ test("explicit Codex reinstall switches only the previous Fippo loader within th
     await writeFile(configPath, original);
     assert.equal((await diagnoseCodexStandaloneMcp(target)).status, "action_required");
     assert.equal(await readFile(configPath, "utf8"), original);
+    // Signed background refresh has narrower authority than reinstall.
+    // Exercise both line endings and the 1/3-server shapes. An old chat
+    // cannot undo a later uninstall, add a server or change any timeout.
+    const running = { ...target, loadedLauncher: old };
+    const refreshed = original.replaceAll(JSON.stringify(old), JSON.stringify(target.loaderPath));
+    assert.equal(buildCodexStandaloneMcpPatch("", running), null);
+    assert.equal(buildCodexStandaloneMcpPatch(refreshed, running), null);
+    if (initial) {
+      assert.equal(buildCodexStandaloneMcpPatch(original.replace(JSON.stringify(old),
+        JSON.stringify(target.loaderPath)), running), null);
+      assert.equal(buildCodexStandaloneMcpPatch(original.replace("enabled = false", "enabled = true"), running), null);
+    }
+    assert.equal((await configureCodexStandaloneMcp(running)).changed, true);
+    assert.equal(await readFile(configPath, "utf8"), refreshed);
+    assert.equal(await configureCodexStandaloneMcp(running), null);
+    await writeFile(configPath, original);
     assert.equal((await configureCodexStandaloneMcp(target)).changed, true);
     assert.equal(await readFile(configPath, "utf8"), expected);
     assert.equal((await configureCodexStandaloneMcp(target)).changed, false);

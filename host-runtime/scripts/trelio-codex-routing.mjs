@@ -1030,6 +1030,8 @@ const previousCodexLoaderPaths = loaderPath => {
   return (previousCodexShellDigests.get(name) ?? []).map(digest => path.join(store, digest, "scripts", name));
 };
 
+export const isPreviousCodexLoader = loaderPath => previousCodexLoaderPaths(loaderPath).includes(loaderPath);
+
 const matchesStandaloneSetting = (statement, equalsIndex, expected, upgradeArray) => {
   if (Array.isArray(expected)) {
     // Native Codex can reformat arrays when saving other settings. Compare
@@ -1047,15 +1049,15 @@ const matchesStandaloneSetting = (statement, equalsIndex, expected, upgradeArray
   return typeof expected === "string" ? decodeComparableTomlString(value) === expected : value === String(expected);
 };
 
-const inspectCodexStandaloneConfig = (source, { nodePath, loaderPath, reinstall = false }) => {
+const inspectCodexStandaloneConfig = (source, { nodePath, loaderPath, reinstall = false, loadedLauncher }) => {
   const servers = standaloneCodexServers({ nodePath, loaderPath });
-  // A doctor invocation must still report a different launcher. Only the
-  // explicit installer can prepare a replacement after staging its own files.
-  const previousLoaders = reinstall ? previousCodexLoaderPaths(loaderPath) : [];
+  // Явная переустановка принимает известные прежние версии. После
+  // initialize заменить разрешено только загрузчик запущенного процесса.
+  // Диагностика сравнивает пути буквально и никогда не готовит замену.
+  const previousLoaders = reinstall ? previousCodexLoaderPaths(loaderPath)
+    .filter(previous => !loadedLauncher || previous === loadedLauncher) : [];
+  const loaderEdits = [];
   const seen = new Map();
-  // Doctor parses the same snapshots without applying any edits. Only the
-  // explicit installer may replace a loader. Background migration reuses
-  // the exact executable and loader that started the live unified server.
   const registrationEdits = [];
   let visibleLegacyServer = false;
   const statements = scanTomlStatements(source);
@@ -1106,7 +1108,7 @@ const inspectCodexStandaloneConfig = (source, { nodePath, loaderPath, reinstall 
         if (field !== "args" || !previousLoaders.includes(current[0])
           || !keyPathEquals(current.slice(1), expected.args.slice(1))) return false;
         const offset = statement.start + values[0].start;
-        registrationEdits.push({ offset, end: offset + values[0].raw.length, text: JSON.stringify(loaderPath) });
+        loaderEdits.push({ offset, end: offset + values[0].raw.length, text: JSON.stringify(loaderPath) });
         return true;
       };
       // Both visible and App-only servers start the signed loader. Accept
@@ -1168,7 +1170,7 @@ const inspectCodexStandaloneConfig = (source, { nodePath, loaderPath, reinstall 
     servers.delete(CODEX_RUNTIME_REMOTE_SERVER);
     servers.delete(CODEX_RUNTIME_LOCAL_SERVER);
   }
-  return { servers, seen, pluginAssignments, registrationEdits, visibleLegacyServer };
+  return { servers, seen, pluginAssignments, registrationEdits, loaderEdits, visibleLegacyServer };
 };
 
 const CODEX_PLUGIN_MIGRATION_MESSAGE =
@@ -1200,9 +1202,9 @@ export const diagnoseCodexStandaloneMcp = async ({ configPath, nodePath, loaderP
 };
 
 export const buildCodexStandaloneMcpPatch = (source, { nodePath, loaderPath, migratePlugin = false,
-  onlyIfLegacyStandalone = false }) => {
-  const { servers, seen, pluginAssignments, registrationEdits, visibleLegacyServer } = inspectCodexStandaloneConfig(source, {
-    nodePath, loaderPath, reinstall: !onlyIfLegacyStandalone,
+  onlyIfLegacyStandalone = false, loadedLauncher }) => {
+  const { servers, seen, pluginAssignments, registrationEdits, loaderEdits, visibleLegacyServer } = inspectCodexStandaloneConfig(source, {
+    nodePath, loaderPath, reinstall: !onlyIfLegacyStandalone, loadedLauncher,
   });
   const newline = source.includes("\r\n") ? "\r\n" : "\n";
   const enabledPlugins = [...pluginAssignments.values()].filter(entry=>entry.value==="true");
@@ -1210,6 +1212,12 @@ export const buildCodexStandaloneMcpPatch = (source, { nodePath, loaderPath, mig
   // server nor take over an active plugin. Both checks use the CAS snapshot.
   if (onlyIfLegacyStandalone && (!visibleLegacyServer || !seen.has(CODEX_RUNTIME_LOCAL_SERVER)
     || enabledPlugins.length)) return null;
+  // Не восстанавливаем удалённые записи и не смешиваем два поколения
+  // в одном профиле. У всех активных таблиц должен совпасть исходный argv[0].
+  // Запуски до удаления, обновления либо переключения профиля теряют право
+  // на запись. Вне явной установки не трогаем таймауты и видимость команд.
+  if (loadedLauncher && (enabledPlugins.length || !seen.has(FIPPO_RUNTIME_SERVER)
+    || seen.size !== servers.size || loaderEdits.length !== seen.size)) return null;
   if (enabledPlugins.length && !migratePlugin) {
     throw new CodexRoutingConfigError("TRELIO_CODEX_PLUGIN_MIGRATION_REQUIRED", CODEX_PLUGIN_MIGRATION_MESSAGE);
   }
@@ -1219,7 +1227,7 @@ export const buildCodexStandaloneMcpPatch = (source, { nodePath, loaderPath, mig
   // the other TOML offsets valid. Existing trust and other settings stay put.
   const migratedPlugin = enabledPlugins.length>0;
   let nextSource = source;
-  const edits = [...registrationEdits, ...enabledPlugins.map(({ offset }) => ({ offset, end: offset + 4, text: "false" }))];
+  const edits = loadedLauncher ? loaderEdits : [...registrationEdits, ...loaderEdits, ...enabledPlugins.map(({ offset }) => ({ offset, end: offset + 4, text: "false" }))];
   for (const { offset, end, text } of edits.sort((a, b) => b.offset - a.offset)) {
     nextSource = nextSource.slice(0, offset) + text + nextSource.slice(end);
   }
@@ -1241,7 +1249,7 @@ export const buildCodexStandaloneMcpPatch = (source, { nodePath, loaderPath, mig
 
 export const configureCodexStandaloneMcp = async ({
   nodePath, loaderPath, migratePlugin = false, verifyMigration,
-  onlyIfPluginEnabled = false, onlyIfLegacyStandalone = false, signal,
+  onlyIfPluginEnabled = false, onlyIfLegacyStandalone = false, loadedLauncher, signal,
   configPath = resolveCodexConfigPath(), filesystem = fs,
 }) => {
   if (![nodePath, loaderPath].every(value => typeof value === "string" && path.isAbsolute(value)
@@ -1250,7 +1258,7 @@ export const configureCodexStandaloneMcp = async ({
       "Для MCP Codex нужны абсолютные пути к Node.js и загрузчику.");
   }
   const state = await readCodexConfig(configPath, filesystem);
-  const patch = buildCodexStandaloneMcpPatch(state.source, { nodePath, loaderPath, migratePlugin, onlyIfLegacyStandalone });
+  const patch = buildCodexStandaloneMcpPatch(state.source, { nodePath, loaderPath, migratePlugin, onlyIfLegacyStandalone, loadedLauncher });
   // An existing session can outlive an uninstall or another process's
   // migration. Unlike an explicit install, never create or repair a direct
   // registration in that case. Use the very same snapshot as the final CAS.
