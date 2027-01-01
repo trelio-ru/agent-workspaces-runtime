@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { MCP_BOOTSTRAP_FILES, readMcpBootstrap } from "./trelio-mcp-bootstrap.mjs";
 import { decodeSkillInstructionGuide, readSignedSkillInstructionGuides } from "./trelio-agent-skill-budget.mjs";
 import { sliceUtf16CodePoints } from "./trelio-context-search-matching.mjs";
 import { isDeepStrictEqual } from "node:util";
@@ -612,7 +613,7 @@ const CODEX_PLUGIN_ID = "trelio-agent-workspaces@trelio-plugins";
 const CODEX_OFFICIAL_MARKETPLACE_SOURCE =
   "https://github.com/trelio-ru/agent-workspaces.git";
 const codexMirrorPath = "/downloads/codex/agent-workspaces.git";
-const codexBootstrapMirrors = [FIPPO_SERVICE_ORIGIN, "https://fippo.ru"].map(origin => origin + codexMirrorPath);
+const legacyCodexMirrors = [FIPPO_SERVICE_ORIGIN, "https://fippo.ru"].map(origin => origin + codexMirrorPath);
 const MINIMUM_NODE_MAJOR_VERSION = 22;
 const RUNTIME_SESSION_DIAGNOSTIC_LIMIT = 256;
 const EXPECTED_RUNTIME_HOOK_COMMAND =
@@ -665,21 +666,7 @@ const CODEX_MARKETPLACE_LIST_ARGUMENTS = Object.freeze([
   "list",
   "--json",
 ]);
-const CODEX_MARKETPLACE_UPDATE_ARGUMENTS = Object.freeze([
-  "plugin",
-  "marketplace",
-  "upgrade",
-  CODEX_MARKETPLACE_NAME,
-  "--json",
-]);
-const CODEX_PLUGIN_INSTALL_ARGUMENTS = Object.freeze([
-  "plugin",
-  "add",
-  CODEX_PLUGIN_ID,
-  "--json",
-]);
 const PLUGIN_UPDATE_COMMAND_TIMEOUT_MS = 2 * 60 * 1000;
-const PLUGIN_UPDATE_NETWORK_RETRY_DELAYS_MS = Object.freeze([1_000, 3_000]);
 // Marketplace packages are intentionally small. These bounds let retention
 // validate the complete immutable plugin tree without allowing a malformed
 // local directory to turn a routine update into an unbounded copy/hash job.
@@ -1129,7 +1116,7 @@ const fippoInstallDirectory = () => process.platform === "win32"
   ? path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"), "Fippo", "workspace-bridge")
   : path.join(os.homedir(), ".config", "fippo", "workspace-bridge");
 const installDirectory = () => !brandedInstall() ? resolveWorkspaceBridgeConfigDirectory() : fippoInstallDirectory();
-const standaloneEntry = () => brandedInstall() ? "fippo.mjs" : CODEX_STANDALONE_SHELL_FILES[0];
+const standaloneEntry = () => brandedInstall() ? "fippo.mjs" : MCP_BOOTSTRAP_FILES[0];
 const codexStandaloneShells = (configDirectory) =>
   path.join(configDirectory,"native-clients","codex","shells");
 
@@ -3591,29 +3578,6 @@ const parseJsonCommandOutput = (rawOutput, commandLabel) => {
   }
 };
 
-const buildChildProcessErrorDetail = (error) => (
-  sliceUtf16CodePoints(String(error?.stderr || error?.stdout || error?.message || error).trim(), 0, 4_000)
-);
-
-export const isCodexPluginAutoUpdateEnvironment = (
-  environment = process.env,
-) => {
-  if (
-    environment.TRELIO_WORKSPACE_DISABLE_AUTO_UPDATE === "1"
-    || environment.TRELIO_WORKSPACE_AUTO_UPDATE_REEXEC === "1"
-    || environment.CLAUDE_CODE_ENTRYPOINT
-    || environment.CLAUDE_ENV_FILE
-    || environment.CLAUDE_EFFORT
-  ) {
-    return false;
-  }
-
-  // Bridge, запущенный из Codex, получает thread id. Не обновляем plugin из
-  // обычного пользовательского терминала: там изменение локального каталога
-  // не является частью уже доверенного Codex plugin lifecycle.
-  return Boolean(environment.CODEX_THREAD_ID);
-};
-
 const parseStableVersion = (rawVersion) => {
   const match = /^(\d{1,9})\.(\d{1,9})\.(\d{1,9})$/u.exec(
     String(rawVersion || "").trim(),
@@ -4376,61 +4340,6 @@ export const startLoadedCodexPluginPreservation = ({
   };
 };
 
-const runCodexPluginMutationWithRetention = async (
-  operation,
-  {
-    preserveLoadedPlugin = true,
-    loadedPluginDirectory = LOADED_CODEX_PLUGIN_DIRECTORY,
-    loadedPluginVersion = PLUGIN_VERSION,
-    retentionDirectory, profile = "human",
-  } = {},
-) => {
-  if (!preserveLoadedPlugin) return operation();
-
-  const loadedEntry = await retainLoadedCodexPluginInstallation({
-    loadedPluginDirectory,
-    loadedPluginVersion,
-    retentionDirectory, profile,
-  });
-
-  let operationResult;
-  let operationError = null;
-  try {
-    operationResult = await operation();
-  } catch (error) {
-    operationError = error;
-  }
-
-  try {
-    await restoreRetainedCodexPluginInstallations({ retentionDirectory, profile });
-  } catch (retentionError) {
-    throw new Error(
-      "Codex обновил plugin cache, но Fippo не смог восстановить пути активных задач.",
-      { cause: retentionError },
-    );
-  }
-
-  if (operationError) throw operationError;
-  return operationResult;
-};
-
-export const isTransientCodexMarketplaceUpdateError = (error) => {
-  if (
-    error?.killed === true
-    || error?.code === "ETIMEDOUT"
-    || error?.code === "ECONNRESET"
-    || error?.code === "EAI_AGAIN"
-  ) {
-    return true;
-  }
-
-  const detail = buildChildProcessErrorDetail(error);
-
-  return /(?:timed?\s*out|timeout|econnreset|eai_again|enotfound|dns|connection|tls|ssl|502|503|504|git\s+ls-remote|index\.lock|another git process)/iu.test(
-    detail,
-  );
-};
-
 const runCodexJsonCommand = async (
   argumentsList,
   {
@@ -4472,7 +4381,7 @@ const assertOfficialCodexMarketplace = async ({
   // never extend the updater's list of trusted distribution repositories.
   const source = marketplace?.marketplaceSource;
   const recognizedMirror = standaloneMigration && profile === "human"
-    && [...codexBootstrapMirrors, DESKTOP_PROFILE_ORIGIN + codexMirrorPath].includes(source?.source);
+    && [...legacyCodexMirrors, DESKTOP_PROFILE_ORIGIN + codexMirrorPath].includes(source?.source);
   if (source?.sourceType !== "git" || (source.source !== selected.repository && !recognizedMirror)) {
     throw new Error(
       "Тихое обновление разрешено только для официального Git marketplace Fippo.",
@@ -4565,28 +4474,6 @@ export const validateCodexHookComponentRequirement = (value, profile) => {
   return {...value};
 };
 
-/** Validate the whole executable dependency, not merely a version or its
- * inventory text. The native trust decision remains separate and mandatory.
- * No mutable main instructions, credentials or new executor belong here. */
-// Проверяем опубликованный тег компонента Codex до изменения установленной версии.
-export const readCodexPluginPublishedRef = async ({profile,version,signal,readGit=runGit}) => {
-  if (profile !== 'humanHooks' || !parseStableVersion(version)) throw new Error('Invalid hook version.');
-  signal?.throwIfAborted();
-  const ref = `refs/tags/hooks-v${version}`;
-  const result=await readGit(['-c','credential.helper=','-c','core.askPass=','ls-remote','--refs',
-    codexRetentionProfile(profile).repository,ref],{signal,timeout:30_000,maxBuffer:16*1024,
-    env:{GIT_TERMINAL_PROMPT:'0',GIT_PAGER:'cat',GIT_ASKPASS:'',SSH_ASKPASS:''}});
-  signal?.throwIfAborted();
-  if(typeof result?.stdout!=='string'||typeof result.stderr!=='string'||result.stderr.length
-    ||Buffer.byteLength(result.stdout)>1024)throw new Error('Codex distribution read was not complete.');
-  const text=result.stdout.trim();
-  if(!text)return false;
-  const parts=text.split('\t');
-  if(parts.length!==2||!/^[a-f0-9]{40}$/u.test(parts[0])||parts[1]!==ref)
-    throw new Error('Codex distribution read was ambiguous.');
-  return true;
-};
-
 export const verifyCodexHookComponentIntegrity = async (root,{version,integritySha256=null,filesystem=fs,profile="humanHooks"}={}) => {
   if (profile !== 'humanHooks') throw new Error("Invalid Codex hook profile.");
   if(!path.isAbsolute(root)||!parseStableVersion(version))throw new Error('Invalid hook component root.');
@@ -4670,118 +4557,11 @@ export const inspectHumanCodexHookComponent = async ({ pluginDirectory = LOADED_
   return { ...result, status: "ready", installedPath };
 };
 
-/** Complete the combined-main -> independent-hooks migration in code. Only an
- * already retained native HUMAN Codex main may install its exact dependency.
- * This is deliberately outside doctor/tool handlers and initialize: loading an
- * enabled plugin performs its dependency migration without model instructions
- * or a second installation command from every existing user. Native trust is
- * still a separate human decision; disabled/changed components stay untouched.
- *
- * The SAME native updater, immutable-source reader, full inventory verifier,
- * code retention and private PID-owned mutex are reused. A durable intent is
- * written BEFORE native add: a lost reply, process death or later uninstall can
- * only reconcile the installed inventory, never replay that write on restart.
- */
-export const migrateHumanCodexHookComponent = async ({
-  entry, environment = process.env, migrationDirectory, retentionDirectory,
-  execFileCommand = execFileAsync, resolveExecutable = resolveCodexExecutable,
-  readPublishedRef = readCodexPluginPublishedRef, signal,
-} = {}) => {
-  if (entry?.profile !== "human" || environment.CLAUDE_CODE_ENTRYPOINT || environment.CLAUDE_ENV_FILE
-    || environment.TRELIO_WORKSPACE_DISABLE_AUTO_UPDATE === "1") return { status: "not_applicable" };
-  const main = entry.installedPath;
-  const codeHome = path.resolve(environment.CODEX_HOME || path.join(os.homedir(), ".codex"));
-  if (!sameLocalPath(main, path.join(codeHome, "plugins/cache/trelio-plugins/trelio-agent-workspaces", entry.version)))
-    return { status: "not_applicable" };
-  // Foreign native shells can inherit CODEX_* from a parent. Their root marker
-  // wins before any Codex discovery/config/installation, just as in legacy MCP
-  // migration. Claude's compatibility CLAUDE_PLUGIN_ROOT alone is not a veto.
-  for (const name of ["plugin.json", "gigacode-extension.json"]) {
-    try { await fs.lstat(path.join(main, name)); return { status: "not_applicable" }; }
-    catch (error) { if (error.code !== "ENOENT") throw error; }
-  }
-  const manifest = await readDiagnosticJsonFile(path.join(main, ".codex-plugin/plugin.json"));
-  if (JSON.stringify(manifest.value?.hooks) !== '{"hooks":{}}') return { status: "not_applicable" };
-  const requirement = await readHumanCodexHookComponentRequirement(main);
-  if (!requirement) return { status: "invalid_requirement" };
-  const explicitlyDisabled = async () => await readCodexPluginEnablement({ pluginId: requirement.pluginId, environment }) === false;
-  if (await explicitlyDisabled()) return { status: "disabled" };
-  const deadline = AbortSignal.timeout(120_000);
-  signal = signal ? AbortSignal.any([signal, deadline]) : deadline;
-  const executable = await resolveExecutable(environment, { signal });
-  if (!executable) return { status: "cli_unavailable" };
-  // Reuse native CLI resolution on all three OSes, including Desktop's narrow
-  // PATH. Keep credential/chat/loader variables out of this model-free child.
-  const execute = (_command, args, options) => execFileCommand(executable, args, { ...options, signal,
-    env: { ...buildCodexEnvironment(environment), GIT_TERMINAL_PROMPT: "0", GIT_PAGER: "cat" } });
-  const inspect = () => inspectHumanCodexHookComponent({ pluginDirectory: main, environment, execFileCommand: execute });
-  const before = await inspect();
-  if (before.status !== "missing") return { status: before.status, component: before };
-  const key = crypto.createHash("sha256").update(JSON.stringify([
-    codeHome, requirement.pluginId, requirement.version, requirement.integritySha256,
-  ])).digest("hex");
-  // Retention roots admit ONLY immutable snapshot IDs. Keep the mutable attempt
-  // journal in a sibling namespace, including when tests/custom callers isolate
-  // retention. Otherwise its first directory would invalidate future snapshots.
-  const root = migrationDirectory ?? path.join(
-    `${retentionDirectory ?? codexRetentionProfile("humanHooks").directory}-migration`, key);
-  await ensurePrivateDirectory(root);
-  const { withMirrorRetentionLock } = await import("./trelio-mirror-retention.mjs");
-  return withMirrorRetentionLock(root, async () => {
-    signal.throwIfAborted();
-    // Another MCP/user may have installed or disabled it while we waited.
-    const current = await inspect();
-    if (current.status !== "missing") return { status: current.status, component: current };
-    const file = path.join(root, "attempt.json");
-    let attempt = null;
-    try {
-      await fs.lstat(file);
-      attempt = await readPrivateJsonFile(file, { maximumBytes: 4096 });
-    }
-    catch (error) { if (error.code !== "ENOENT") throw error; }
-    if (attempt !== null) {
-      if (Object.keys(attempt).sort().join(",") !== "integritySha256,pluginId,schemaVersion,state,version"
-        || attempt.schemaVersion !== 1 || attempt.pluginId !== requirement.pluginId
-        || attempt.version !== requirement.version || attempt.integritySha256 !== requirement.integritySha256
-        || !["attempted", "installed"].includes(attempt.state)) throw new Error("Invalid hook migration receipt.");
-      return { status: "installation_unconfirmed" };
-    }
-    // A stale/missing/foreign marketplace is a preflight failure, never an
-    // excuse to register another source or overwrite an existing component.
-    const inventory = await readCodexPluginUpdateInventory({ profile: "humanHooks", environment, execFileCommand: execute });
-    if (inventory.state !== "absent" || inventory.desiredVersion !== requirement.version)
-      return { status: "source_unavailable" };
-    if (!await readPublishedRef({ profile: "humanHooks", version: requirement.version, signal }))
-      return { status: "publication_pending" };
-    const last = await inspect();
-    if (last.status !== "missing") return { status: last.status, component: last };
-    if (await explicitlyDisabled()) return { status: "disabled" };
-    signal.throwIfAborted();
-    attempt = { schemaVersion: 1, ...requirement, state: "attempted" };
-    await writePrivateJsonFile(file, attempt);
-    try {
-      await runCodexPluginMutationWithRetention(() => resolveInstalledCodexPluginBridge({
-        profile: "humanHooks", minimumVersion: requirement.version, environment, execFileCommand: execute,
-        preserveLoadedPlugin: false,
-      }), { loadedPluginDirectory: main, loadedPluginVersion: entry.version,
-        retentionDirectory: retentionDirectory ?? path.dirname(entry.entryDirectory), profile: "human" });
-    } catch {
-      // Native stdout/stderr can contain local config/paths. Preserve the
-      // durable attempt and determine success ONLY by a fresh exact read.
-    }
-    const after = await inspect();
-    if (after.status !== "ready") return { status: "installation_unconfirmed" };
-    await writePrivateJsonFile(file, { ...attempt, state: "installed" });
-    return { status: "installed", approvalStatus: "client_managed_unknown", component: after };
-  });
-};
-
 /** The existing MCP keeps both exact code trees alive after initialize. Native
  * plugin updates can prune versioned cache paths while this client still owns
  * their command/skill references. Preserve only the verified installed hook
  * component alongside main, with the SAME retention engine and EOF lifetime.
- * Missing hooks are migrated separately through the native manager; disabled
- * or changed hooks are never enabled/overwritten by preservation. */
+ * Never install, enable or replace components. Only migrate to direct MCP. */
 export const startHumanCodexPluginPreservation = (options = {}) => {
   const main = startLoadedCodexPluginPreservation(options);
   let hooks = null;
@@ -4819,13 +4599,10 @@ export const startHumanCodexPluginPreservation = (options = {}) => {
     }
     const requirement = await readHumanCodexHookComponentRequirement(entry.installedPath);
     if (!requirement || closed) return entry;
-    let component = await inspectHookComponent({ ...options, pluginDirectory: entry.installedPath, environment });
-    if (["missing", "not_checked"].includes(component.status)) {
-      const migrate = options.migrateHookComponent ?? migrateHumanCodexHookComponent;
-      const migration = await migrate({ ...options, entry, environment, signal: migrationAbort.signal });
-      if (closed) return entry;
-      component = migration.component ?? await inspectHookComponent({ ...options, pluginDirectory: entry.installedPath, environment });
-    }
+    // Сохранение исполняемых файлов старого чата не даёт права менять
+    // список компонентов. При отсутствии hooks оставляем запрет операций,
+    // требующих доказательства, и не устанавливаем плагин снова.
+    const component = await inspectHookComponent({ ...options, pluginDirectory: entry.installedPath, environment });
     if (component.status !== "ready" || closed) return entry;
     hooks = startLoadedCodexPluginPreservation({ ...options,
       // Component version and pinned common shell version are independent. The
@@ -4852,169 +4629,6 @@ export const startHumanCodexPluginPreservation = (options = {}) => {
     await ready.catch(() => {});
     await Promise.all([main.close(), hooks?.close()]);
   } };
-};
-
-export const resolveInstalledCodexPluginBridge = async ({
-  minimumVersion = null,
-  execFileCommand = execFileAsync,
-  environment = process.env,
-  filesystem = fs,
-  verifyMarketplace = true,
-  preserveLoadedPlugin = true,
-  loadedPluginDirectory = LOADED_CODEX_PLUGIN_DIRECTORY,
-  loadedPluginVersion = PLUGIN_VERSION,
-  retentionDirectory, profile = "human",
-} = {}) => {
-  const selected = codexRetentionProfile(profile);
-  if (verifyMarketplace) {
-    await assertOfficialCodexMarketplace({ execFileCommand, environment, profile });
-  }
-  const installation = await runCodexPluginMutationWithRetention(
-    () => runCodexJsonCommand(
-      profile === "human" ? CODEX_PLUGIN_INSTALL_ARGUMENTS : ["plugin", "add", selected.pluginId, "--json"],
-      { execFileCommand, environment },
-    ),
-    {
-      preserveLoadedPlugin,
-      loadedPluginDirectory,
-      loadedPluginVersion,
-      retentionDirectory, profile,
-    },
-  );
-  const installedPath = typeof installation?.installedPath === "string"
-    ? path.resolve(installation.installedPath)
-    : null;
-  const version = typeof installation?.version === "string"
-    ? installation.version.trim()
-    : "";
-
-  if (
-    installation?.pluginId !== selected.pluginId
-    || installation?.marketplaceName !== selected.marketplace
-    || !installedPath
-    || !parseStableVersion(version)
-    || (minimumVersion && !isStableVersionAtLeast(version, minimumVersion))
-  ) {
-    return null;
-  }
-
-  const pluginDirectoryMetadata = await filesystem.lstat(installedPath);
-  if (
-    !pluginDirectoryMetadata.isDirectory()
-    || pluginDirectoryMetadata.isSymbolicLink()
-  ) {
-    throw new Error("Codex вернул небезопасный каталог установленного Fippo plugin.");
-  }
-
-  const manifestPath = path.join(installedPath, ".codex-plugin", "plugin.json");
-  const bridgePath = path.join(installedPath, "scripts", profile !== "human" ? "trelio-host-runtime-loader.mjs" : "trelio-workspace.mjs");
-  const [manifestMetadata, bridgeMetadata, manifest] = await Promise.all([
-    filesystem.lstat(manifestPath),
-    filesystem.lstat(bridgePath),
-    filesystem.readFile(manifestPath, "utf8").then((value) => JSON.parse(value)),
-  ]);
-
-  if (
-    !manifestMetadata.isFile()
-    || manifestMetadata.isSymbolicLink()
-    || !bridgeMetadata.isFile()
-    || bridgeMetadata.isSymbolicLink()
-    || manifest?.name !== selected.name
-    || manifest?.version !== version
-  ) {
-    throw new Error("Установленный Fippo plugin не прошёл проверку manifest/entrypoint.");
-  }
-
-  return {
-    version,
-    installedPath,
-    bridgePath,
-  };
-};
-
-export const updateCodexPluginMarketplace = async ({
-  minimumVersion = null,
-  onlyIfNewerThan = null, beforeInstall = null,
-  execFileCommand = execFileAsync,
-  environment = process.env,
-  filesystem = fs,
-  waitForRetry = wait,
-  preserveLoadedPlugin = true,
-  loadedPluginDirectory = LOADED_CODEX_PLUGIN_DIRECTORY,
-  loadedPluginVersion = PLUGIN_VERSION,
-  retentionDirectory, profile = "human", signal,
-} = {}) => {
-  const selected = codexRetentionProfile(profile);
-  let lastError = null;
-
-  await assertOfficialCodexMarketplace({ execFileCommand, environment, profile });
-
-  for (
-    let attempt = 0;
-    attempt <= (PLUGIN_UPDATE_NETWORK_RETRY_DELAYS_MS.length);
-    attempt += 1
-  ) {
-    try {
-      const result = await runCodexPluginMutationWithRetention(
-        () => runCodexJsonCommand(
-          profile === "human" ? CODEX_MARKETPLACE_UPDATE_ARGUMENTS : ["plugin", "marketplace", "upgrade", selected.marketplace, "--json"],
-          { execFileCommand, environment },
-        ),
-        {
-          preserveLoadedPlugin,
-          loadedPluginDirectory,
-          loadedPluginVersion,
-          retentionDirectory, profile,
-        },
-      );
-      const errors = Array.isArray(result?.errors) ? result.errors : [];
-
-      if (
-        !Array.isArray(result?.selectedMarketplaces)
-        || !result.selectedMarketplaces.includes(selected.marketplace)
-        || errors.length > 0
-      ) {
-        throw new Error("Codex не подтвердил обновление Fippo marketplace.");
-      }
-
-      const installation = await resolveInstalledCodexPluginBridge({
-        minimumVersion,
-        execFileCommand,
-        environment,
-        filesystem,
-        verifyMarketplace: false,
-        preserveLoadedPlugin,
-        loadedPluginDirectory,
-        loadedPluginVersion,
-        retentionDirectory, profile,
-      });
-      if (!installation) {
-        throw new Error(
-          minimumVersion
-            ? `Codex marketplace не установил требуемую стабильную версию v${minimumVersion}.`
-            : "Codex marketplace не вернул проверяемую стабильную версию Fippo plugin.",
-        );
-      }
-
-      return installation;
-    } catch (error) {
-      lastError = error;
-      const retryDelay = PLUGIN_UPDATE_NETWORK_RETRY_DELAYS_MS[attempt];
-
-      if (
-        retryDelay === undefined
-        || !isTransientCodexMarketplaceUpdateError(error)
-      ) {
-        break;
-      }
-
-      await waitForRetry(retryDelay);
-    }
-  }
-
-  throw new Error(
-    `Тихое обновление Fippo plugin не выполнено: ${buildChildProcessErrorDetail(lastError)}`,
-  );
 };
 
 const removePlaintextBridgeSessionToken = async (
@@ -21936,12 +21550,43 @@ export const buildDeepseekBundle = ({ pluginRoot }) => {
   };
 };
 
+// Для нативного адаптера нужен загрузчик, который проверит подписанный
+// пакет при следующем старте. Название в манифесте другого клиента этого
+// не подтверждает. Проверяем файл именно в переданном корне, не разыскивая
+// альтернативные установки или профили. Сохранённый старый путь тоже годится.
+const resolveMcpLoaderRoot = async (directory, errorCode) => {
+  if (!directory) throw new Error(errorCode);
+  const root = await fs.realpath(directory);
+  const info = await fs.lstat(path.join(root, "scripts", MCP_BOOTSTRAP_FILES[0]));
+  if (!info.isFile()) throw new Error(errorCode);
+  return root;
+};
+
+// Cursor и Antigravity принимают обычный mcpServers. Оба процесса
+// используют один проверяющий загрузчик, но только первый открывает OAuth
+// своего клиента. Второй обслуживает локальные действия и не видит токен.
+// Готовим фрагмент для штатного импорта. Путь к настройкам и их слияние
+// принадлежат клиенту, который может иметь несколько рабочих профилей.
+export const prepareDesktopMcp = async (client, {
+  root = process.env.TRELIO_PLUGIN_ROOT, nodePath = process.execPath,
+} = {}) => {
+  const directory = await resolveMcpLoaderRoot(root, "FIPPO_MCP_BOOTSTRAP_REQUIRED");
+  const loader = path.join(directory, "scripts", MCP_BOOTSTRAP_FILES[0]);
+  // Cursor сохраняет базовый профиль локальных навыков, Antigravity — свой.
+  // Отдельную ячейку OAuth для каждого выбирает --desktop-oauth.
+  const server = args => ({
+    command: nodePath, args: [loader, "mcp", ...args],
+    env: { FIPPO_MCP_NAMES: "1", ...(client === "antigravity" && { TRELIO_WORKSPACE_CLIENT_PROFILE: client }) },
+  });
+  return { mcpServers: {
+    fippo: server(["--desktop-oauth", client]),
+    "fippo-remote-skills": server([]),
+  } };
+};
+
 export const installDeepseekBundle = async ({ pluginRoot = process.env.TRELIO_PLUGIN_ROOT,
   configDirectory = installDirectory() } = {}) => {
-  if (!pluginRoot) throw new Error("TRELIO_HARNESS_PLUGIN_ROOT_REQUIRED");
-  const root = await fs.realpath(pluginRoot);
-  const manifest = JSON.parse(await fs.readFile(path.join(root, ".claude-plugin", "plugin.json"), "utf8"));
-  if (manifest.name !== "trelio-agent-workspaces") throw new Error("TRELIO_HARNESS_PLUGIN_ROOT_REQUIRED");
+  const root = await resolveMcpLoaderRoot(pluginRoot, "TRELIO_HARNESS_PLUGIN_ROOT_REQUIRED");
   const files = buildDeepseekBundle({ pluginRoot: root });
   const digest = crypto.createHash("sha256").update(JSON.stringify(files)).digest("hex");
   const directory = path.join(configDirectory, "native-clients", "deepseek-harness", "bundles", digest);
@@ -21997,10 +21642,7 @@ export const buildKimiWorkBundle = ({ pluginRoot, nodePath = process.execPath })
 
 export const installKimiWorkBundle = async ({ pluginRoot = process.env.TRELIO_PLUGIN_ROOT,
   configDirectory = installDirectory(), nodePath = process.execPath } = {}) => {
-  if (!pluginRoot) throw new Error("TRELIO_KIMI_PLUGIN_ROOT_REQUIRED");
-  const root = await fs.realpath(pluginRoot);
-  const manifest = JSON.parse(await fs.readFile(path.join(root, ".claude-plugin", "plugin.json"), "utf8"));
-  if (manifest.name !== "trelio-agent-workspaces") throw new Error("TRELIO_KIMI_PLUGIN_ROOT_REQUIRED");
+  const root = await resolveMcpLoaderRoot(pluginRoot, "TRELIO_KIMI_PLUGIN_ROOT_REQUIRED");
   const files = buildKimiWorkBundle({ pluginRoot: root, nodePath });
 
   // Plugin Builder can update a manifest during registration (for example,
@@ -22026,13 +21668,6 @@ export const installKimiWorkBundle = async ({ pluginRoot = process.env.TRELIO_PL
     nextAction: "Register this exact directory as a personal plugin in Kimi Work, install it from Plugins → Personal, then call fippo_connect.",
   };
 };
-
-const CODEX_STANDALONE_SHELL_FILES = [
-  "trelio-host-runtime-loader.mjs",
-  "trelio-host-runtime-shell.mjs",
-  "trelio-host-runtime-download.mjs",
-  "trelio-mcp-startup-budget.mjs",
-];
 
 const codexStandaloneDiagnosticCommand = ({ configPath, nodePath, loaderPath }) => {
   const args = [loaderPath, "bridge", "doctor", "--client", "codex", "--codex-home", path.dirname(configPath), "--json"];
@@ -22066,7 +21701,7 @@ export const verifyCodexStandaloneMigration = async ({ environment, execFileComm
 const readStandaloneShell = async (shellRoot, includeWrapper = false) => {
   if (!shellRoot || !path.isAbsolute(shellRoot)) throw new Error("TRELIO_CODEX_SHELL_REQUIRED");
   const sourceRoot=await fs.realpath(shellRoot);
-  const names = CODEX_STANDALONE_SHELL_FILES.map(name => `scripts/${name}`);
+  const names = MCP_BOOTSTRAP_FILES.map(name => `scripts/${name}`);
   if (includeWrapper) names.push("scripts/fippo.mjs");
   return Promise.all(names.map(async name => {
     const source = path.join(sourceRoot,name);
@@ -22127,67 +21762,13 @@ const publishStandaloneShell = async ({ files, configDirectory, claude = false, 
   } finally {
     await fs.rm(stage, { recursive: true, force: true });
   }
-  return path.join(directory, "scripts", claude || branded ? "fippo.mjs" : CODEX_STANDALONE_SHELL_FILES[0]);
+  return path.join(directory, "scripts", claude || branded ? "fippo.mjs" : MCP_BOOTSTRAP_FILES[0]);
 };
 
-// This is the public bootstrap used by Fippo v0.62.1. The plugin launching
-// this process can still contain the pre-fallback loader. Do not copy it,
-// update the marketplace, execute a checkout, or trust a moving branch tip.
-const codexBootstrapCommit = "1a4c82665799762890131b5f10fb903f58938b75";
-const codexBootstrapDigest = "3dc467d05f3a73650cb85eb50337d0fabd436b81e25f2c06edaaa4f26cfe86c0";
-
-// The public source is about 48 KiB. Fetch only those blobs first: the
-// static mirrors require transferring the entire Git history even for one
-// file. A blocked GitHub route falls back to the two official Git mirrors.
-// No OAuth headers or local filenames are sent to any of the three.
-const readCodexBootstrapFiles = async ({ fetchPublic, signal }) => {
-  const pending = new AbortController();
-  const requestSignal = AbortSignal.any([signal, pending.signal, AbortSignal.timeout(20_000)]);
-  const base = "https://raw.githubusercontent.com/trelio-ru/agent-workspaces/" + codexBootstrapCommit
-    + "/plugins/trelio-agent-workspaces/";
-  try {
-    return await Promise.all(CODEX_STANDALONE_SHELL_FILES.map(async name => {
-      const relative = "scripts/" + name;
-      const response = await fetchPublic(base + relative, {
-        signal: requestSignal, credentials: "omit", redirect: "error",
-      });
-      if (response.status !== 200) throw new Error("FIPPO_CODEX_BOOTSTRAP_UNAVAILABLE");
-      return [relative, await readBoundedResponseBuffer(response, 256 * 1024)];
-    }));
-  } finally {
-    // If any blob failed, do not leave the other requests active or mix
-    // files across providers. The digest covers all four files together.
-    pending.abort();
-  }
-};
-
-const readCodexBootstrapMirror = async ({ mirror, root, readGit, signal }) => {
-  const cwd = await fs.mkdtemp(path.join(root, ".bootstrap-"));
-  try {
-    // The static Git mirror serves a complete pack, not a shallow fetch.
-    // Read four raw blobs from the pinned tree. No worktree, filters, hooks,
-    // submodule, credential helper, user rewrite or redirect can select code.
-    const env = Object.fromEntries(Object.keys(process.env)
-      .filter(key => /^GIT_/iu.test(key)).map(key => [key, undefined]));
-    Object.assign(env, { HOME: cwd, USERPROFILE: cwd, GIT_CONFIG_GLOBAL: GIT_DISABLED_GLOBAL_CONFIG_PATH,
-      GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "", SSH_ASKPASS: "",
-      GIT_ALLOW_PROTOCOL: "https", GIT_NO_REPLACE_OBJECTS: "1" });
-    const options = { cwd, env, signal, windowsHide: true };
-    await readGit(["init", "--bare", "--quiet"], options);
-    await readGit(["-c", "credential.helper=", "-c", "http.followRedirects=false", "-c", "gc.auto=0",
-      "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", mirror, "HEAD"], options);
-    const files = [];
-    for (const name of CODEX_STANDALONE_SHELL_FILES) {
-      const relative = "scripts/" + name;
-      const object = codexBootstrapCommit + ":plugins/trelio-agent-workspaces/" + relative;
-      const { stdout } = await readGit(["cat-file", "blob", object], { ...options, encoding: null });
-      files.push([relative, stdout]);
-    }
-    return files;
-  } finally {
-    await fs.rm(cwd, { recursive: true, force: true, maxRetries: 3 });
-  }
-};
+// Отпечаток четырёх канонических файлов и создаваемого fippo.mjs.
+// Его знает подписанный установщик ещё до захвата config.toml. Точный путь
+// нужен плану записи, даже если на диске пока нет ни одного файла MCP.
+const codexBootstrapDigest = "7992b6bd5f0719409b4fae0ea8ae5f65016907b345343168e2bf728536a7f906";
 
 const codexMigrationDisabled = environment =>
   environment.TRELIO_WORKSPACE_DISABLE_AUTO_UPDATE === "1" || environment.TRELIO_WORKSPACE_CLIENT_PROFILE
@@ -22202,7 +21783,7 @@ const migrateLoadedCodexStandalone = async ({ environment, signal, configDirecto
   const directory = await loadedCodexStandaloneShell(environment.TRELIO_PLUGIN_ROOT, configDirectory);
   if (!directory) return;
   const branded = environment.FIPPO_MCP_NAMES === "1";
-  const loaderPath = path.join(directory, "scripts", branded ? "fippo.mjs" : CODEX_STANDALONE_SHELL_FILES[0]);
+  const loaderPath = path.join(directory, "scripts", branded ? "fippo.mjs" : MCP_BOOTSTRAP_FILES[0]);
   const { withMirrorRetentionLock } = await import("./trelio-mirror-retention.mjs");
   return withMirrorRetentionLock(path.dirname(codexStandaloneShells(configDirectory)), async () => {
     // A directory with the right name can contain a local edit or a partial
@@ -22220,11 +21801,10 @@ const migrateLoadedCodexStandalone = async ({ environment, signal, configDirecto
 // Only a loaded human Codex plugin reaches this function. Split registrations
 // have two independent processes, and the same user can open several chats.
 // Serialize them in the private shell store, then let the existing installer
-// parse the current TOML and fence its exact contents across the download.
+// parse the current TOML and fence its exact contents across installation.
 const migrateLoadedCodexPlugin = async ({
   entry, environment, signal, configDirectory = fippoInstallDirectory(),
-  execFileCommand = execFileAsync, resolveExecutable = resolveCodexExecutable, readGit = runGit,
-  fetchPublic = globalThis.fetch,
+  execFileCommand = execFileAsync, resolveExecutable = resolveCodexExecutable, readBootstrap = readMcpBootstrap,
 }) => {
   if (codexMigrationDisabled(environment)) return;
   const root = path.dirname(codexStandaloneShells(configDirectory));
@@ -22244,24 +21824,15 @@ const migrateLoadedCodexPlugin = async ({
         env: { ...buildCodexEnvironment(environment), GIT_TERMINAL_PROMPT: "0", GIT_PAGER: "cat" } });
       const stillLoaded = () => verifyCodexStandaloneMigration({ entry, environment, execFileCommand: execute });
       if (!await stillLoaded()) return false;
-      let files = await readCodexBootstrapFiles({ fetchPublic, signal }).catch(() => null);
-      for (const mirror of codexBootstrapMirrors) {
-        if (files) break;
-        signal.throwIfAborted();
-        try {
-          files = await readCodexBootstrapMirror({ mirror, root, readGit,
-            signal: AbortSignal.any([signal, AbortSignal.timeout(45_000)]) });
-        } catch (error) {
-          // Switching read-only mirrors never retries configuration writes.
-          // A package mismatch below is final for this startup.
-          if (mirror === codexBootstrapMirrors.at(-1)) throw error;
-        }
-      }
+      // Перенос не зависит от Git, DNS и состояния старой витрины.
+      // Берём только байты из этого же подписанного рантайма. До записи
+      // файлов сверяем общий отпечаток вместе с публичной точкой входа.
+      const files = await readBootstrap(signal);
       signal.throwIfAborted();
       const installed = await publishStandaloneShell({ files, configDirectory, branded: true,
         expectedDigest: codexBootstrapDigest });
       // Native updates may replace a plugin under the same enabled TOML
-      // key during a slow fetch. The config CAS alone cannot see this.
+      // key during local installation. The config CAS alone cannot see this.
       return sameLocalPath(installed, loaderPath) && await stillLoaded();
     },
   }), { signal });
@@ -22456,11 +22027,8 @@ export const prepareMultiToolInstallation = async ({
     typeof value === "string" && path.isAbsolute(value) && !value.includes("\0")
   ))) throw new Error("TRELIO_MULTITOOL_PLUGIN_ROOT_REQUIRED");
 
-  const root = await fs.realpath(pluginRoot);
-  const manifest = JSON.parse(await fs.readFile(path.join(root, ".claude-plugin", "plugin.json"), "utf8"));
-  if (manifest.name !== "trelio-agent-workspaces") throw new Error("TRELIO_MULTITOOL_PLUGIN_ROOT_REQUIRED");
-  const loaderPath = path.join(root, "scripts", "trelio-host-runtime-loader.mjs");
-  if (!(await fs.stat(loaderPath)).isFile()) throw new Error("TRELIO_MULTITOOL_PLUGIN_ROOT_REQUIRED");
+  const root = await resolveMcpLoaderRoot(pluginRoot, "TRELIO_MULTITOOL_PLUGIN_ROOT_REQUIRED");
+  const loaderPath = path.join(root, "scripts", MCP_BOOTSTRAP_FILES[0]);
 
   const importsRoot = path.join(configDirectory, "native-clients", "multitool", "imports");
   await ensurePrivateDirectory(importsRoot);
@@ -22513,12 +22081,8 @@ const prepareDesktopStdioBundle = async ({
   if (![pluginRoot, nodePath].every(value => (
     typeof value === "string" && path.isAbsolute(value) && !value.includes("\0")
   ))) throw new Error(`${errorPrefix}_PLUGIN_ROOT_REQUIRED`);
-  const root = await fs.realpath(pluginRoot);
-  const manifest = JSON.parse(await fs.readFile(path.join(root, ".claude-plugin", "plugin.json"), "utf8"));
-  const loaderPath = path.join(root, "scripts", "trelio-host-runtime-loader.mjs");
-  if (manifest.name !== "trelio-agent-workspaces" || !(await fs.stat(loaderPath)).isFile()) {
-    throw new Error(`${errorPrefix}_PLUGIN_ROOT_REQUIRED`);
-  }
+  const root = await resolveMcpLoaderRoot(pluginRoot, `${errorPrefix}_PLUGIN_ROOT_REQUIRED`);
+  const loaderPath = path.join(root, "scripts", MCP_BOOTSTRAP_FILES[0]);
   const source = [
     "// Generated by the signed Fippo runtime. The official loader verifies every startup.",
     `import { runHostRuntimeLoader } from ${JSON.stringify(pathToFileURL(loaderPath).href)};`,
@@ -22664,39 +22228,6 @@ const printHelp = () => {
   process.stdout.write("  trelio-workspace secret set --secret UUID --file PATH --format fields-json\n");
 };
 
-const runUpdatedBridgeEntrypoint = async (
-  bridgePath,
-  rawArguments,
-  {
-    environment = process.env,
-    spawnProcess = spawn,
-  } = {},
-) => (
-  new Promise((resolve, reject) => {
-    const child = spawnProcess(
-      process.execPath,
-      [bridgePath, ...rawArguments],
-      {
-        env: {
-          ...nativeCodexBridgeChildEnvironment(environment),
-          TRELIO_WORKSPACE_AUTO_UPDATE_REEXEC: "1",
-        },
-        shell: false,
-        stdio: "inherit",
-        windowsHide: true,
-      },
-    );
-    child.once("error", reject);
-    child.once("exit", (exitCode, signal) => {
-      if (signal) {
-        reject(new Error(`Обновлённый Fippo bridge завершён сигналом ${signal}.`));
-        return;
-      }
-      resolve(exitCode ?? 1);
-    });
-  })
-);
-
 const runStableHostRuntimeLoader = async (
   loaderPath,
   argumentsList,
@@ -22799,172 +22330,15 @@ export const recoverBridgeHostRuntimeUpgrade = async (
   }
 };
 
-const buildPluginUpdateFallbackError = ({
-  compatibility,
-  updated,
-  cause = null,
-  codexRuntime,
-}) => {
-  const updateCommand = typeof compatibility?.update?.codexCommand === "string"
-    ? compatibility.update.codexCommand
-    : "codex plugin marketplace upgrade trelio-plugins";
-  const minimumVersion = typeof compatibility?.minimumVersion === "string"
-    ? `v${compatibility.minimumVersion}`
-    : "актуальная версия";
-
-  if (updated) {
-    return new Error(
-      `Fippo Agent Workspaces обновлён до ${minimumVersion}, но текущая задача `
-      + "не смогла безопасно перечитать plugin. Начните новую задачу и повторите "
-      + "исходное действие. Полностью перезапускайте Codex только если новая "
-      + "задача по-прежнему видит старую версию или не загружает MCP tools.",
-    );
-  }
-
-  if (!codexRuntime) {
-    return new Error(
-      `Обновите Fippo Agent Workspaces до ${minimumVersion} штатным plugin manager `
-      + "клиента и сначала перечитайте plugins или начните новую задачу. Полный "
-      + "перезапуск нужен только если новый контекст остаётся на старой версии.",
-    );
-  }
-
-  const causeDetail = cause
-    ? ` Причина автоматического обновления: ${buildChildProcessErrorDetail(cause)}`
-    : "";
-  return new Error(
-    `Не удалось тихо обновить Fippo Agent Workspaces до ${minimumVersion}. `
-    + `Выполните \`${updateCommand}\` и повторите действие в этой задаче. `
-    + "Если она продолжает использовать старую версию, начните новую задачу; "
-    + `полный перезапуск Codex оставьте последним fallback.${causeDetail}`,
-  );
-};
-
-export const recoverBridgePluginUpgrade = async (
-  error,
-  {
-    rawArguments = process.argv.slice(2),
-    environment = process.env,
-    execFileCommand = execFileAsync,
-    filesystem = fs,
-    spawnProcess = spawn,
-    waitForRetry = wait,
-    preserveLoadedPlugin = true,
-    loadedPluginDirectory = LOADED_CODEX_PLUGIN_DIRECTORY,
-    loadedPluginVersion = PLUGIN_VERSION,
-    retentionDirectory = CODEX_PLUGIN_RETENTION_DIRECTORY,
-  } = {},
-) => {
-  if (!(error instanceof BridgePluginUpgradeRequiredError)) {
-    return { handled: false, error };
-  }
-
-  const compatibility = error.compatibility;
-  const codexRuntime = isCodexPluginAutoUpdateEnvironment(environment);
-  const codexTask = Boolean(
-    environment.CODEX_THREAD_ID
-    && !environment.CLAUDE_CODE_ENTRYPOINT
-    && !environment.CLAUDE_ENV_FILE
-    && !environment.CLAUDE_EFFORT,
-  );
-  const minimumVersion = typeof compatibility?.minimumVersion === "string"
-    ? compatibility.minimumVersion
-    : null;
-  const sameTaskRetryAllowed =
-    compatibility?.update?.sameTaskRetryAllowed === true;
-
-  if (environment.TRELIO_WORKSPACE_AUTO_UPDATE_REEXEC === "1") {
-    return {
-      handled: false,
-      error: buildPluginUpdateFallbackError({
-        compatibility,
-        updated: true,
-        codexRuntime: codexTask,
-      }),
-    };
-  }
-
-  if (!codexRuntime) {
-    return {
-      handled: false,
-      error: buildPluginUpdateFallbackError({
-        compatibility,
-        updated: false,
-        codexRuntime: codexTask,
-      }),
-    };
-  }
-
-  let installation = null;
-
-  try {
-    // Пользователь либо другой owning process мог уже установить новую
-    // immutable plugin-версию. Сначала спрашиваем exact installedPath у Codex
-    // и только при реальном hard gate выполняем marketplace refresh.
-    installation = await resolveInstalledCodexPluginBridge({
-      minimumVersion,
-      execFileCommand,
-      environment,
-      filesystem,
-      preserveLoadedPlugin,
-      loadedPluginDirectory,
-      loadedPluginVersion,
-      retentionDirectory,
-    });
-    if (!installation) {
-      installation = await updateCodexPluginMarketplace({
-        minimumVersion,
-        execFileCommand,
-        environment,
-        filesystem,
-        waitForRetry,
-        preserveLoadedPlugin,
-        loadedPluginDirectory,
-        loadedPluginVersion,
-        retentionDirectory,
-      });
-    }
-  } catch (updateError) {
-    return {
-      handled: false,
-      error: buildPluginUpdateFallbackError({
-        compatibility,
-        updated: false,
-        cause: updateError,
-        codexRuntime: true,
-      }),
-    };
-  }
-
-  if (!installation || !sameTaskRetryAllowed) {
-    return {
-      handled: false,
-      error: buildPluginUpdateFallbackError({
-        compatibility,
-        updated: true,
-        codexRuntime: true,
-      }),
-    };
-  }
-
-  try {
-    const exitCode = await runUpdatedBridgeEntrypoint(
-      installation.bridgePath,
-      rawArguments,
-      { environment, spawnProcess },
-    );
-    return { handled: true, exitCode };
-  } catch (reexecError) {
-    return {
-      handled: false,
-      error: buildPluginUpdateFallbackError({
-        compatibility,
-        updated: true,
-        cause: reexecError,
-        codexRuntime: true,
-      }),
-    };
-  }
+// Старые серверы могут вернуть требование обновить оболочку и команду
+// marketplace. Она не обновляет установленный загрузчик MCP, а повтор
+// исходного действия через другой исполняемый файл был бы небезопасен.
+// Обновление подписанного пакета обрабатывается отдельно, до этой ветки.
+export const recoverBridgePluginUpgrade = async error => {
+  if (!(error instanceof BridgePluginUpgradeRequiredError)) return { handled: false, error };
+  return { handled: false, error: new Error(
+    "FIPPO_MCP_BOOTSTRAP_UPDATE_REQUIRED: обновите подключение MCP через «Подключить» в Fippo. Сохраните профиль и действующую авторизацию.",
+  ) };
 };
 
 class CloudDeviceApprovalRequired extends Error {
@@ -23074,6 +22448,11 @@ export const runWorkspaceCommand = async (rawArguments = process.argv.slice(2)) 
     process.stdout.write(`${JSON.stringify(await install({
       migratePlugin: rawArguments[2] === "--migrate-plugin",
     }), null, 2)}\n`);
+  } else if (command === "cursor" || command === "antigravity") {
+    if (rawArguments.length !== 2 || rawArguments[1] !== "install") {
+      throw new Error("Команда " + command + " поддерживает только install без параметров.");
+    }
+    process.stdout.write(JSON.stringify(await prepareDesktopMcp(command), null, 2) + "\n");
   } else if (command === "deepseek") {
     if (positional.length !== 1 || positional[0] !== "install" || Object.keys(options).length) {
       throw new Error("Команда deepseek поддерживает только install без параметров.");

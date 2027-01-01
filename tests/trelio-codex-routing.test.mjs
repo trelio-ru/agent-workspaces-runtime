@@ -177,16 +177,23 @@ test("explicit Codex reinstall switches only the previous Fippo loader within th
   const root = await mkdtemp(path.join(os.tmpdir(), "fippo-codex-upgrade-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const configPath = path.join(root, "config.toml");
-  const loader = digest => path.join(root, "Папка приложения", "native-clients", "codex", "shells",
-    digest, "scripts", "fippo.mjs");
-  const target = { ...standalonePaths, configPath,
-    loaderPath: loader("3dc467d05f3a73650cb85eb50337d0fabd436b81e25f2c06edaaa4f26cfe86c0") };
-  // Test both Git line endings, the fresh name and the two historical App
-  // names. A second install should leave even a reformatted array untouched.
-  for (const oldDigest of [
-    "0574f636060e982983b4b26474274de278d6853ca32236f52cc471a425d3d388",
-    "df2be59b9dcd4319ee11ae26803f343a77a1a178007808e7c79ba801402c4cf2",
+  for (const [entry, nextDigest, oldDigest] of [
+    ...[
+      "0574f636060e982983b4b26474274de278d6853ca32236f52cc471a425d3d388",
+      "df2be59b9dcd4319ee11ae26803f343a77a1a178007808e7c79ba801402c4cf2",
+      "3dc467d05f3a73650cb85eb50337d0fabd436b81e25f2c06edaaa4f26cfe86c0",
+      "e380fc097afea1f251a86516b4eb0a082e18e4a029fdf94330013f87d13a4600",
+    ].map(old => ["fippo.mjs", "7992b6bd5f0719409b4fae0ea8ae5f65016907b345343168e2bf728536a7f906", old]),
+    ...[
+      "19e1ee5d85b9757b6a7bb7d65f8e7f62742a134742f9518529cd88e31eecc4df",
+      "26870f9006bc3b67cbd5a8bd04d6bcf34aad90a1cde2d861684cc96b131ae735",
+      "2d58ab58fc6e7bdff256030c3b380666cb5bedd5261be9461ead1bc0d64752a8",
+      "21e83ec9ccc026ffe0e4d61e9a969a299aacbc4052e9a32854e333e0369eb9b7",
+    ].map(old => ["trelio-host-runtime-loader.mjs", "355010ac93af645a8a4c8854a76d73edf75c4d5a8188fe75e503518f2efa578e", old]),
   ]) for (const initial of ["", legacyMainPlugin + "\r\nenabled = false\r\n"]) {
+    const loader = digest => path.join(root, "Папка приложения", "native-clients", "codex", "shells",
+      digest, "scripts", entry);
+    const target = { ...standalonePaths, configPath, loaderPath: loader(nextDigest) };
     const old = loader(oldDigest);
     const original = buildCodexStandaloneMcpPatch(initial, { ...target, loaderPath: old }).nextSource
       .replaceAll("args = [", "args = [\r\n    ").replaceAll("startup_timeout_sec = 120", "startup_timeout_sec = 60")
@@ -203,6 +210,7 @@ test("explicit Codex reinstall switches only the previous Fippo loader within th
     // One foreign value in the second table must cancel the entire edit.
     for (const conflict of [
       original.replace(oldDigest, "a".repeat(64)),
+      original.replace(entry, entry === "fippo.mjs" ? "trelio-host-runtime-loader.mjs" : "fippo.mjs"),
       original.replace("Папка приложения", "Другой профиль"),
       original.replace(initial ? '"app-compat"' : '"fippo"', '"foreign"'),
       original.replace('"--codex"', '"extra","--codex"'),

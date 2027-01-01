@@ -1,6 +1,5 @@
-import { readFile } from "node:fs/promises";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
 import { get_encoding } from "tiktoken";
 
 import { AGENT_SKILL_ROUTING_INSTRUCTIONS, buildLocalProposalRenderResult, handleLocalMcpMessage, handleToolCall } from "./trelio-remote-mcp.mjs";
@@ -31,38 +30,10 @@ export const CONTEXT_TOKENIZER = Object.freeze({
 const tokenEncoder = get_encoding(CONTEXT_TOKENIZER.encoding);
 process.once("exit", () => tokenEncoder.free());
 
-const scriptDirectory = path.dirname(fileURLToPath(import.meta.url));
-const defaultPluginRoot = process.env.TRELIO_AGENT_WORKSPACES_PLUGIN_ROOT
-  ? path.resolve(process.env.TRELIO_AGENT_WORKSPACES_PLUGIN_ROOT)
-  : path.resolve(
-    scriptDirectory,
-    "..",
-    "..",
-    "..",
-    "agent-workspaces",
-    "plugins",
-    "trelio-agent-workspaces",
-  );
-
-// Это не список всех reference-файлов plugin. Он описывает именно обычный
-// task-scoped Run: discovery, lifecycle и три обязательных post-acceptance
-// решения. Отдельный bundle-reference добавляется во второй сценарий, потому
-// что он нужен только когда в одном ответе действительно появляются 2+ cards.
-export const TASK_RUN_REQUIRED_SKILL_PATHS = [
-  "skills/trelio-workspace-worker/SKILL.md",
-  "skills/trelio-workspace-worker/references/scope-and-context.md",
-  "skills/trelio-workspace-worker/references/agent-run.md",
-  "skills/trelio-workspace-worker/references/workspace-context-review.md",
-  "skills/trelio-workspace-worker/references/task-run.md",
-  "skills/trelio-workspace-worker/references/task-status-proposals.md",
-  "skills/trelio-workspace-worker/references/task-comment-proposals.md",
-  "skills/trelio-workspace-worker/references/task-checklist-proposals.md",
-];
-
-export const TASK_RUN_PROPOSAL_BUNDLE_PATH =
-  "skills/trelio-workspace-worker/references/task-proposal-bundles.md";
-export const LOCAL_COMPANY_CONTEXT_PATH =
-  "skills/trelio-workspace-worker/references/local-company-context.md";
+// В прямой установке нет SKILL.md, автоматически читаемых с диска.
+// Поля исторического формата оставлены для совместимости со сборщиком
+// отчёта. Инструкции initialize и ответов MCP измеряются отдельно ниже.
+export const TASK_RUN_REQUIRED_SKILL_PATHS = Object.freeze([]);
 
 export const PLUGIN_CONTEXT_BUDGET_LIMITS = Object.freeze({
   runtimeAgentsBytes: 10_000,
@@ -170,16 +141,6 @@ export const sumMeasurements = (measurements) => {
   return {
     ...total,
     estimatedTokensUtf8Div4: Math.ceil(total.bytesUtf8 / 4),
-  };
-};
-
-const readMeasuredFile = async (relativePath, pluginRoot) => {
-  const text = await readFile(path.join(pluginRoot, relativePath), "utf8");
-
-  return {
-    id: relativePath,
-    source: relativePath,
-    ...measureContextText(text),
   };
 };
 
@@ -326,13 +287,7 @@ const buildLocalResponseMeasurements = async () => {
   };
 };
 
-export const buildPluginContextBudgetReport = async ({
-  pluginRoot = defaultPluginRoot,
-} = {}) => {
-  // The runtime and plugin deliberately live in different repositories. The
-  // report accepts the exact plugin checkout instead of recreating or vendoring
-  // its model-visible files inside the runtime repository.
-  const resolvedPluginRoot = path.resolve(pluginRoot);
+export const buildPluginContextBudgetReport = async () => {
   // A fixed fictional owner measures the full historical surface offline.
   // Live rights filtering must not make this ceiling pass by dropping tools.
   const listed = await handleLocalMcpMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" }, {
@@ -346,19 +301,10 @@ export const buildPluginContextBudgetReport = async ({
     tools.map((tool) => prefixed ? { ...tool, description: `${AGENT_SKILL_ROUTING_INSTRUCTIONS}${tool.description ?? ""}` } : tool),
   ));
   const localResponses = await buildLocalResponseMeasurements();
-  const requiredSkillFiles = await Promise.all(
-    TASK_RUN_REQUIRED_SKILL_PATHS.map((relativePath) => (
-      readMeasuredFile(relativePath, resolvedPluginRoot)
-    )),
-  );
-  const proposalBundleFile = await readMeasuredFile(
-    TASK_RUN_PROPOSAL_BUNDLE_PATH,
-    resolvedPluginRoot,
-  );
-  const localCompanyContextFile = await readMeasuredFile(
-    LOCAL_COMPANY_CONTEXT_PATH,
-    resolvedPluginRoot,
-  );
+  const requiredSkillFiles = [];
+  const noBundledFile = { id: "none", source: "none", ...measureContextText("") };
+  const proposalBundleFile = noBundledFile;
+  const localCompanyContextFile = noBundledFile;
   const localProviderToolSchemas = {
     id: "local-provider-tool-schemas",
     source: "scripts/trelio-local-context.mjs#local-provider-tools",
@@ -376,7 +322,7 @@ export const buildPluginContextBudgetReport = async ({
     source: "scripts/trelio-workspace.mjs#AGENT_WORKSPACE_RUNTIME_AGENTS_MARKDOWN",
     ...measureContextText(AGENT_WORKSPACE_RUNTIME_AGENTS_MARKDOWN),
   };
-  const workerSkill = requiredSkillFiles[0];
+  const workerSkill = noBundledFile;
   const requiredTaskRunSkills = sumMeasurements(requiredSkillFiles);
   const taskRunWithProposalBundle = sumMeasurements([
     ...requiredSkillFiles,
@@ -397,7 +343,7 @@ export const buildPluginContextBudgetReport = async ({
       appOnlyLocalTools: listed.result.tools.length - localTools.length,
       taskRunLocalTools: taskRunLocalTools.length,
       requiredTaskRunSkillFiles: TASK_RUN_REQUIRED_SKILL_PATHS.length,
-      proposalBundleSkillFiles: TASK_RUN_REQUIRED_SKILL_PATHS.length + 1,
+      proposalBundleSkillFiles: 0,
     },
     layers: {
       runtimeAgents,
@@ -458,7 +404,7 @@ const formatMeasurement = (label, measurement) => (
 );
 
 export const formatPluginContextBudgetReport = (report) => [
-  "Trelio Agent Workspaces · context budget",
+  "Fippo MCP · context budget",
   "",
   formatMeasurement("Runtime AGENTS.md", report.layers.runtimeAgents),
   formatMeasurement("After compaction: recovery reminder", report.conditionalInstructions.compactionRecovery),
@@ -469,11 +415,11 @@ export const formatPluginContextBudgetReport = (report) => [
     report.scenarios.taskRunWithProposalBundle,
   ),
   formatMeasurement(
-    "Required plugin layer",
+    "Required runtime layer",
     report.scenarios.requiredTaskRunPluginLayer,
   ),
   formatMeasurement(
-    "Plugin layer + proposal bundle",
+    "Runtime layer + proposal bundle",
     report.scenarios.taskRunWithProposalBundlePluginLayer,
   ),
   formatMeasurement("Local provider tool schemas", report.layers.localProviderToolSchemas),
@@ -506,20 +452,8 @@ const isEntrypoint = process.argv[1]
 
 if (isEntrypoint) {
   const rawArguments = process.argv.slice(2);
-  const pluginRootFlagIndex = rawArguments.indexOf("--plugin-root");
-  const pluginRoot = pluginRootFlagIndex === -1
-    ? defaultPluginRoot
-    : rawArguments[pluginRootFlagIndex + 1];
-
-  if (!pluginRoot || rawArguments.some((argument, index) => (
-    argument !== "--json"
-    && argument !== "--plugin-root"
-    && index !== pluginRootFlagIndex + 1
-  ))) {
-    throw new Error("Use [--json] [--plugin-root /path/to/plugin].");
-  }
-
-  const report = await buildPluginContextBudgetReport({ pluginRoot });
+  if (rawArguments.some(argument => argument !== "--json")) throw new Error("Use [--json].");
+  const report = await buildPluginContextBudgetReport();
 
   if (rawArguments.includes("--json")) {
     process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);

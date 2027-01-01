@@ -8,7 +8,9 @@ import { buildTrelioInstallationDiagnostic } from "../host-runtime/scripts/treli
 
 import { installClaudeStandaloneMcp, inspectClaudeStandaloneMcp, installCodexStandaloneMcp, installDeepseekBundle, readCodexPluginUpdateInventory,
   verifyCodexStandaloneMigration } from "../host-runtime/scripts/trelio-workspace.mjs";
-import { pluginDirectory } from "./test-layout.mjs";
+import { fileURLToPath } from "node:url";
+import { pluginDirectory as archivedPlugin } from "./test-layout.mjs";
+const mcpRoot = fileURLToPath(new URL("../mcp", import.meta.url));
 import { DEEPSEEK_HARNESS_VERSION_RANGE, DEEPSEEK_HARNESS_QUALIFIED_VERSION } from "../host-runtime/scripts/trelio-component-versions.mjs";
 
 test("Codex installs only a persistent signed-runtime launcher and preserves history and OAuth files", async t => {
@@ -22,7 +24,7 @@ test("Codex installs only a persistent signed-runtime launcher and preserves his
   for (const fixture of ["auth.json", "history.jsonl"]) {
     await fs.writeFile(path.join(codexHome, fixture), "opaque fixture\n", { mode: 0o600 });
   }
-  const options = { shellRoot: pluginDirectory, configDirectory: directory, configPath };
+  const options = { shellRoot: mcpRoot, configDirectory: directory, configPath };
   await assert.rejects(installCodexStandaloneMcp(options), { code: "TRELIO_CODEX_PLUGIN_MIGRATION_REQUIRED" });
   await assert.rejects(installCodexStandaloneMcp({ ...options, migratePlugin: true, verifyMigration: async () => false }),
     { code: "TRELIO_CODEX_PLUGIN_MIGRATION_UNVERIFIED" });
@@ -38,7 +40,7 @@ test("Codex installs only a persistent signed-runtime launcher and preserves his
   assert.equal((await fs.readdir(scripts)).length, 4);
   const loaderName = "trelio-host-runtime-loader.mjs";
   assert.deepEqual(await fs.readFile(path.join(scripts, loaderName)),
-    await fs.readFile(path.join(pluginDirectory, "scripts", loaderName)));
+    await fs.readFile(path.join(mcpRoot, "scripts", loaderName)));
   const configured = await fs.readFile(configPath, "utf8");
   assert.ok(configured.includes(JSON.stringify(path.join(scripts, loaderName))));
   assert.equal((await installCodexStandaloneMcp(options)).changed, false);
@@ -56,7 +58,7 @@ test("Codex migration qualifies the official bundled marketplace without changin
   const marketplace = "trelio-plugins", name = "trelio-agent-workspaces";
   const root = path.join(directory, "marketplace");
   const codexHome = path.join(directory, "codex");
-  const manifest = JSON.parse(await fs.readFile(path.join(pluginDirectory, ".codex-plugin/plugin.json"), "utf8"));
+  const manifest = JSON.parse(await fs.readFile(path.join(archivedPlugin, ".codex-plugin/plugin.json"), "utf8"));
   const installedManifest = path.join(codexHome, "plugins/cache", marketplace, name, manifest.version, ".codex-plugin/plugin.json");
   await fs.mkdir(path.dirname(installedManifest), { recursive: true });
   await fs.writeFile(installedManifest, JSON.stringify(manifest));
@@ -99,7 +101,7 @@ test("Codex migration qualifies the official bundled marketplace without changin
 test("native bundle is immutable, uses signed selection and never edits a Harness profile", async t => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "trelio-dsh-install-"));
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
-  const options = { pluginRoot: pluginDirectory, configDirectory: directory };
+  const options = { pluginRoot: mcpRoot, configDirectory: directory };
   const installed = await installDeepseekBundle(options);
   assert.equal(installed.installedInHarness, false);
   assert.equal(Object.hasOwn(installed, "experimental"), false);
@@ -177,7 +179,7 @@ test("new Codex installations use only the Fippo registration and reuse its sign
   try {
     process.env.FIPPO_MCP_NAMES = "1";
     const configPath = path.join(directory, "config.toml");
-    const options = { shellRoot: pluginDirectory, configDirectory: directory, configPath };
+    const options = { shellRoot: mcpRoot, configDirectory: directory, configPath };
     const installed = await installCodexStandaloneMcp(options);
     const source = await fs.readFile(configPath, "utf8");
     assert.match(source, /\[mcp_servers.fippo-runtime\]/u);
@@ -197,7 +199,7 @@ const claudeFixture = async t => {
   // touch the developer's own Claude settings, OAuth store or approved hooks.
   const home = await fs.mkdtemp(path.join(os.tmpdir(), "Fippo Claude's profile-"));
   t.after(() => fs.rm(home, { recursive: true, force: true }));
-  return { home, environment: {}, shellRoot: pluginDirectory, configDirectory: path.join(home, "bridge") };
+  return { home, environment: {}, shellRoot: mcpRoot, configDirectory: path.join(home, "bridge") };
 };
 
 test("Claude Code registers both signed Local MCP routes with hooks disabled", async t => {

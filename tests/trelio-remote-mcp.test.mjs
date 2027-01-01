@@ -7713,25 +7713,12 @@ test("integration-only completion can reach the full context review without a ta
   const instructions = await readRoutingInstructionsFromInitialize();
   const reference = "trelio-workspace-worker/references/workspace-context-review.md";
   assert.ok(instructions.includes(reference));
-  const review = await readFile(path.join(pluginDirectory, "skills", reference), "utf8");
-  for (const entrypoint of [
-    "trelio-skill-catalog/SKILL.md",
-    "trelio-workspace-worker/SKILL.md",
-    "trelio-workspace-worker/references/accepted-workspace-read.md",
-    "trelio-workspace-worker/references/external-services.md",
-  ]) {
-    const markdown = await readFile(path.join(pluginDirectory, "skills", entrypoint), "utf8");
-    assert.ok(markdown.includes("workspace-context-review.md"), entrypoint);
-  }
-  for (const outcome of ["saved", "no_new_context", "not_authorized", "blocked"]) {
-    assert.ok(review.includes("`" + outcome + "`"), outcome);
-  }
-  // The common review distinguishes durable acceptance from a local draft and
-  // retains policy/encryption boundaries on the integration-only path.
-  for (const invariant of ["Workspace/Run/candidate head", "checkpoint/draft",
-    "manual/capture/maintain", "encrypted provider", "get_agent_instructions"]) {
-    assert.ok(review.includes(invariant), invariant);
-  }
+  // Для исторического клиента сохраняем точный адрес. Новый клиент
+  // получает само правило по MCP без обращения к каталогу навыков на диске.
+  const direct = await handleLocalMcpMessage({ jsonrpc: "2.0", method: "initialize", id: 1, params: { protocolVersion: "2025-03-26" } },
+    { codexMcpUnified: true, codexMcpRuntime: true });
+  assert.ok(direct.result.instructions);
+  assert.ok(!direct.result.instructions.includes(reference));
 });
 
 test("platform routing sends a provider-neutral signed skill through runtimeExecution", async () => {

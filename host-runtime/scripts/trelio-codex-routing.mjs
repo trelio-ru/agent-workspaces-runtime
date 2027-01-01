@@ -999,21 +999,35 @@ const standaloneCodexServers = ({ nodePath, loaderPath }) => {
   ]);
 };
 
-// stageStandaloneShell names the directory by the bytes of the four loader
-// files and the generated wrapper. Git can check out the same 1c629f70 commit
-// as LF or CRLF. Only these previous Fippo paths in the *same* shell store
-// belong to the installer. Never infer ownership from a hex directory alone.
-const previousCodexShellDigests = [
-  "0574f636060e982983b4b26474274de278d6853ca32236f52cc471a425d3d388",
-  "df2be59b9dcd4319ee11ae26803f343a77a1a178007808e7c79ba801402c4cf2",
-];
+// Предыдущие официальные сборки, в каждом случае LF и Git for Windows
+// с CRLF. Четыре исходных файла и комплект с fippo.mjs имеют разные
+// отпечатки. Один только вид каталога SHA-256 не доказывает, что мы им
+// управляем. Сохраняем точку входа, путь профиля и все аргументы MCP.
+const previousCodexShellDigests = new Map([
+  ["trelio-host-runtime-loader.mjs", [
+    // 5bf43ea — первое прямое подключение с отдельным бюджетом старта.
+    "19e1ee5d85b9757b6a7bb7d65f8e7f62742a134742f9518529cd88e31eecc4df",
+    "26870f9006bc3b67cbd5a8bd04d6bcf34aad90a1cde2d861684cc96b131ae735",
+    // 1a4c826 — вариант с резервным каналом обновления.
+    "2d58ab58fc6e7bdff256030c3b380666cb5bedd5261be9461ead1bc0d64752a8",
+    "21e83ec9ccc026ffe0e4d61e9a969a299aacbc4052e9a32854e333e0369eb9b7",
+  ]],
+  ["fippo.mjs", [
+    // 1c629f70 и 1a4c826 с публичной точкой входа.
+    "0574f636060e982983b4b26474274de278d6853ca32236f52cc471a425d3d388",
+    "df2be59b9dcd4319ee11ae26803f343a77a1a178007808e7c79ba801402c4cf2",
+    "3dc467d05f3a73650cb85eb50337d0fabd436b81e25f2c06edaaa4f26cfe86c0",
+    "e380fc097afea1f251a86516b4eb0a082e18e4a029fdf94330013f87d13a4600",
+  ]],
+]);
 
 const previousCodexLoaderPaths = loaderPath => {
   const bundle = path.dirname(path.dirname(loaderPath));
   const store = path.dirname(bundle);
+  const name = path.basename(loaderPath);
   if (path.basename(store) !== "shells" || path.basename(path.dirname(store)) !== "codex"
-    || loaderPath !== path.join(bundle, "scripts", "fippo.mjs")) return [];
-  return previousCodexShellDigests.map(digest => path.join(store, digest, "scripts", "fippo.mjs"));
+    || loaderPath !== path.join(bundle, "scripts", name)) return [];
+  return (previousCodexShellDigests.get(name) ?? []).map(digest => path.join(store, digest, "scripts", name));
 };
 
 const matchesStandaloneSetting = (statement, equalsIndex, expected, upgradeArray) => {

@@ -145,28 +145,13 @@ signing and release verification remain unchanged.
 
 ### Ordinary integration inputs
 
-For ordinary local integration, the selected candidate suites that import
-`tests/test-layout.mjs` directly or through test helpers require a plugin
-checkout. Before running tests or preparing their dependencies, the gate
-validates the plugin manifest and launcher. It looks for the `agent-workspaces`
-checkout beside the registered canonical runtime checkout, including when the
-task worktree is in a temporary directory. Set
-`TRELIO_AGENT_WORKSPACES_PLUGIN_ROOT` to the exact plugin directory or its
-repository root to test a separate checkout. An invalid override fails before
-running suites. Other local plans need no plugin checkout. Hosted workflow
-jobs still set the exact plugin directory in their own checkout. Every job
-running plugin preservation, including Windows ARM64, checks out the plugin
-under `_contracts/agent-workspaces` before the suite reads the manifest and
-the pinned launcher files. The worker artifact contains neither.
-
-Cross-repository checks read the plugin checkout separately. The shell
-manifest assertions cover the current Code Mode registrations, the 3.3.0
-local MCP exception and the older hook registrations. Runtime release precedes
-shell rollout, so the bundled instruction checks also accept equivalent
-wording from the installed shell and the new candidate.
-For Claude's HTTP MCP manifest, the current endpoint is `https://fippo.to/mcp`.
-The check also accepts the exact previous `https://trelio.ru/mcp` endpoint
-and verifies the same transport and OAuth client in both generations.
+Ordinary and hosted checks use the exact candidate's `fippo.mjs` and
+`mcp/scripts/`. There is no marketplace checkout. The signed-chain test
+verifies the packaged installers against real stdio initialization. The
+legacy command fixtures in `tests/fixtures/legacy-hooks` reproduce the
+published 3.3.4 ABI for existing chats. `tests/test-layout.mjs` creates
+the minimal historical metadata in a disposable directory. It never
+installs anything into a client or supplies executable runtime code.
 
 The native Linux browser lane probes the hosted Ubuntu suite over HTTPS before
 selecting the main archive or the Linux Kernel Archives mirror. It replaces

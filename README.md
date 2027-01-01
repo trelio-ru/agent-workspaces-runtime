@@ -1,34 +1,22 @@
-# Trelio Agent Workspaces Runtime
+# Fippo MCP Runtime
 
-Публичный generic host runtime для Trelio Agent Workspaces. Он выполняет
-локальный Git/data plane, lifecycle hooks, local MCP, encrypted-company
-материализацию и общие security/credential primitives.
+Подключение Fippo работает через MCP. Из корня официальной копии на коммите,
+указанном в разделе «Подключить», выполните `node fippo.mjs __update`.
+Используйте `node fippo.mjs bridge <клиент> install` для нужного клиента.
 
-Устанавливаемый плагин находится в отдельном репозитории
-[`trelio-ru/agent-workspaces`](https://github.com/trelio-ru/agent-workspaces).
-Для Codex доступна [прямая регистрация MCP без плагина](docs/agent-workspace-runtime.md#codex-standalone-mcp).
-Для сторонних клиентов доступна [регистрация обоих MCP-серверов по stdio](docs/agent-workspace-runtime.md#generic-stdio-mcp).
-Подписанный content-addressed runtime загружается одним и тем же проверяющим
-загрузчиком на обоих маршрутах.
+- [Codex](docs/agent-workspace-runtime.md#codex-standalone-mcp) и Claude Code Local сохраняют постоянный загрузчик.
+- Для Cursor и Antigravity команды `bridge cursor install` и
+  `bridge antigravity install` возвращают `mcpServers`. Сохраните каталог
+  загрузчика и добавьте полученные записи в настройках клиента.
+- [Другие клиенты](docs/agent-workspace-runtime.md#generic-stdio-mcp) используют два канала stdio.
 
-## Граница репозиториев
+## Устройство подключения
 
-Этот репозиторий владеет:
-
-- исходниками `host-runtime/**`;
-- deterministic package builder;
-- runtime tests для Linux, macOS и Windows;
-- cross-repository contract tests со stable plugin shell;
-- offline context-budget report.
-
-Plugin-репозиторий владеет manifests, hooks, launchers, loader/verifier, bundled
-skills и assets. Backend Trelio владеет Ed25519 signing, публикацией descriptor и
-package, compatibility gates и atomic activation. Signing key никогда не попадает
-в GitHub Actions или этот репозиторий.
-
-Runtime и plugin выпускаются независимо. Совместимый runtime release не меняет
-plugin version и не требует marketplace update. Новый plugin release нужен только
-при изменении stable shell или их публичного ABI.
+`fippo.mjs` вызывает проверяющий загрузчик из `mcp/scripts`. Он запускает только
+проверенный подписанный пакет. [Восстановление после паузы](docs/mcp-startup.md)
+сохраняет исходный запрос клиента. Исходники `host-runtime` служат для сборки.
+Ключ подписи и активация версии принадлежат серверу Fippo. Для прежних чатов
+сохранены их имена MCP и обработка уже выданных запросов.
 
 ### Восстановление подключения из hook
 
@@ -474,7 +462,7 @@ Runtime не выбирает другую версию plugin cache и не м�
 
 ```bash
 npm run worktree:bootstrap
-export TRELIO_AGENT_WORKSPACES_PLUGIN_ROOT=/absolute/path/to/agent-workspaces/plugins/trelio-agent-workspaces
+node tests/trelio-mcp-bootstrap.test.mjs
 node tests/trelio-host-runtime-entry.test.mjs
 node tests/trelio-workspace.test.mjs
 npm run test:context-budget
@@ -498,8 +486,8 @@ npm run build:host-runtime -- \
   --output /tmp/trelio-host-runtime.skillpkg
 ```
 
-Builder включает только исполняемые runtime sources. Maintainer report
-`report-context-budget.mjs`, tests и plugin checkout в package не попадают.
+Сборщик включает исполняемый код и данные установщика. Тесты и отчёт
+о размере контекста остаются в исходниках.
 
 Offline context-budget report:
 
@@ -507,8 +495,7 @@ Offline context-budget report:
 отдельно; последний приходит только после сжатия, без company rules/profile.
 
 ```bash
-npm run report:context-budget -- \
-  --plugin-root /absolute/path/to/agent-workspaces/plugins/trelio-agent-workspaces
+npm run report:context-budget
 ```
 
 ## Релизы

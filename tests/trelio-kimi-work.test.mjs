@@ -13,7 +13,7 @@ import { buildKimiWorkBundle, installKimiWorkBundle, prepareMimoDesktopInstallat
 import { createHarnessConnection, createDesktopOAuthMcpHandler, createKimiMcpHandler, createKimiLocalMcpHandler, remoteMcpHttpRequest, runKimiStdioHost } from "../host-runtime/scripts/trelio-remote-mcp.mjs";
 import { connectRemoteMcpOAuth } from "../host-runtime/scripts/trelio-remote-mcp-oauth.mjs";
 import { remoteMcpOAuthSessionAccount } from "../host-runtime/scripts/trelio-remote-mcp-oauth-vault.mjs";
-import { pluginDirectory } from "./test-layout.mjs";
+const mcpRoot = fileURLToPath(new URL("../mcp", import.meta.url));
 
 const origin = "https://trelio.ru";
 const metadata = { issuer: origin, authorization_endpoint: `${origin}/oauth/authorize`,
@@ -49,7 +49,7 @@ test("all fixed native profiles negotiate gzip only for catalog reads", async ()
 test("Kimi installer prepares a fresh signed launch after Plugin Builder updates the previous manifest", async t => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "trelio-kimi-install-"));
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
-  const options = { pluginRoot: pluginDirectory, configDirectory: directory };
+  const options = { pluginRoot: mcpRoot, configDirectory: directory };
   const result = await installKimiWorkBundle(options);
   assert.equal(result.installedInKimiWork, false);
   const manifestPath = path.join(result.bundleDirectory, "kimi.plugin.json");
@@ -85,7 +85,7 @@ test("Kimi installer prepares a fresh signed launch after Plugin Builder updates
 test("parallel Kimi installs succeed with a modified legacy digest bundle and leave it intact", async t => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "trelio-kimi-legacy-"));
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
-  const pluginRoot = await fs.realpath(pluginDirectory);
+  const pluginRoot = await fs.realpath(mcpRoot);
   const files = buildKimiWorkBundle({ pluginRoot });
   const manifest = JSON.parse(files["kimi.plugin.json"]);
   manifest.version = "0.1.0";
@@ -1159,7 +1159,7 @@ test("MultiTool installer prepares an exact signed-loader launch without modifyi
   await fs.writeFile(configurationPath, existing);
 
   const localAppData = path.join(homeDirectory, "AppData", "Local");
-  const options = { pluginRoot: pluginDirectory, configDirectory: directory, homeDirectory,
+  const options = { pluginRoot: mcpRoot, configDirectory: directory, homeDirectory,
     environment: { LOCALAPPDATA: localAppData }, platform: process.platform === "linux" ? "darwin" : process.platform };
   await assert.rejects(prepareMultiToolInstallation({ ...options, platform: "linux" }), /TRELIO_MULTITOOL_PLATFORM_UNSUPPORTED/u);
   const first = await prepareMultiToolInstallation(options);
@@ -1225,7 +1225,7 @@ test("a fresh public Kimi manifest uses Fippo throughout", async t => {
   const previous = process.env.FIPPO_MCP_NAMES;
   try {
     process.env.FIPPO_MCP_NAMES = "1";
-    const { bundleDirectory } = await installKimiWorkBundle({ pluginRoot: pluginDirectory, configDirectory: directory });
+    const { bundleDirectory } = await installKimiWorkBundle({ pluginRoot: mcpRoot, configDirectory: directory });
     const json = await fs.readFile(path.join(bundleDirectory, "kimi.plugin.json"), "utf8");
     assert.equal(JSON.parse(json).name, "fippo-agent-workspaces");
     assert.doesNotMatch(json, /trelio/iu);

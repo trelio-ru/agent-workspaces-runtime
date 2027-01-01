@@ -1,17 +1,12 @@
 import {spawnSync} from 'node:child_process';
-import fs from 'node:fs';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {policy, read} from './git-coordinator.mjs';
+import {read} from './git-coordinator.mjs';
 import {readRuntimeCiPlan} from './runtime-ci-plan.mjs';
 import {prepareWindowsWorkerForLocalChecks} from './runtime-windows-worker-preflight.mjs';
 import {isHostRuntimePackageInput} from './host-runtime-package-layout.mjs';
 
 const signedChainSuite = 'tests/trelio-hook-signed-chain.test.mjs';
-const pluginLayout = 'tests/test-layout.mjs';
-const pluginRootVariable = 'TRELIO_AGENT_WORKSPACES_PLUGIN_ROOT';
-const pluginName = 'trelio-agent-workspaces';
-
 const isTest = file => /^(?:scripts|tests)\/[^/]+\.test\.mjs$/u.test(file);
 const isJavaScript = file => /\.(?:mjs|js|cjs)$/u.test(file);
 const isText = file => /\.(?:mjs|js|cjs|json|sh|ps1)$/u.test(file);
@@ -46,6 +41,14 @@ const npmManifests = ['package.json', 'package-lock.json'];
 // that happens to pass without exercising the changed input. Native OS lanes
 // and deterministic package builds remain part of the unchanged full release.
 const owners = new Map([
+  // Публичная точка входа запускается дочерним процессом. Четыре файла
+  // одновременно входят в подписанный установщик как данные.
+  ...['hooks.json', 'launch-trelio-node', 'launch-trelio-node.cmd', 'resolve-node.ps1'].map(name =>
+    ['tests/fixtures/legacy-hooks/' + name, [signedChainSuite, 'tests/trelio-runtime-session.test.mjs',
+      'tests/trelio-runtime-session-timeout.test.mjs', 'tests/trelio-workspace.test.mjs']]),
+  ['fippo.mjs', ['tests/trelio-mcp-bootstrap.test.mjs', signedChainSuite]],
+  ...['host-runtime-loader', 'host-runtime-shell', 'host-runtime-download', 'mcp-startup-budget'].map(name =>
+    ['mcp/scripts/trelio-' + name + '.mjs', ['tests/trelio-mcp-bootstrap.test.mjs', signedChainSuite]]),
   ['host-runtime/scripts/native-private-process/PrivateProcess.cpp', ['tests/trelio-windows-native-private.test.mjs']],
   ['host-runtime/scripts/native-bridge-keychain/BridgeKeychain.swift', ['tests/trelio-hook-private-session.test.mjs']],
   ['host-runtime/scripts/native-secret-browser/SecretBrowser.cs', ['tests/trelio-secret-browser-native.test.mjs']],
@@ -102,7 +105,6 @@ function add(map, key, value) {
 
 function impactGraph(before, after) {
   const executionOwners = new Map(), literalOwners = new Map(), consumers = new Map();
-  const pluginSuites = new Set();
   for (const snapshot of [before, after]) {
     const refs = new Map([...snapshot].filter(([, text]) => typeof text === 'string')
       .map(([file, text]) => [file, sourceReferences(file, text)]));
@@ -117,9 +119,6 @@ function impactGraph(before, after) {
         visited.add(file);
         for (const dependency of refs.get(file)?.imports ?? []) {
           add(executionOwners, dependency, suite);
-          // Historical imports select tests after a change, but only imports
-          // in the candidate require that candidate to have a plugin checkout.
-          if (snapshot === after && dependency === pluginLayout) pluginSuites.add(suite);
           // Test helpers are part of the suite, not a production boundary.
           // Follow them fully, but do not explode through every production
           // import of a large Workspace entrypoint.
@@ -130,7 +129,7 @@ function impactGraph(before, after) {
       inspect(suite);
     }
   }
-  return {executionOwners, literalOwners, consumers, pluginSuites};
+  return {executionOwners, literalOwners, consumers};
 }
 
 /** Main is a focused boundary gate, not a claim of full impact coverage.
@@ -241,7 +240,6 @@ export function planMainChecks(paths, {before, after}) {
     testPackages.push(directory);
   }
   return {syntax: [...syntax].sort(), tests: [...tests].sort(), dependencies, testPackages, coordination,
-    requiresPluginCheckout: [...tests].some(suite => graph.pluginSuites.has(suite)),
     reasons: Object.fromEntries([...reasons].sort().map(([suite, values]) => [suite, [...values].sort()]))};
 }
 
@@ -287,36 +285,6 @@ export function readMainCheckSnapshot(repository, revision) {
   return snapshot;
 }
 
-function isPluginRoot(directory) {
-  try {
-    const manifest = JSON.parse(fs.readFileSync(path.join(directory, '.claude-plugin', 'plugin.json'), 'utf8'));
-    return manifest?.name === pluginName && fs.statSync(path.join(directory, 'scripts', 'launch-trelio-node')).isFile();
-  } catch (error) {
-    if (error instanceof SyntaxError || ['ENOENT', 'ENOTDIR', 'EISDIR', 'EACCES', 'EPERM'].includes(error.code)) return false;
-    throw error;
-  }
-}
-
-function resolvePluginCheckout(cwd) {
-  const override = process.env[pluginRootVariable];
-  if (override) {
-    const root = path.resolve(cwd, override);
-    const nested = path.join(root, 'plugins', pluginName);
-    if (isPluginRoot(root)) return root;
-    if (isPluginRoot(nested)) return nested;
-    // An explicit path may select a compatibility branch. Falling back to
-    // the usual sibling here could make the wrong plugin tree pass CI.
-    throw Error(`Invalid ${pluginRootVariable}: ${root}. Set it to the plugin directory or its agent-workspaces checkout.`);
-  }
-  // Integration worktrees often live in TMPDIR. The clone-local registration
-  // used by the coordinator is shared by those worktrees and anchors discovery
-  // to the same canonical checkout on every invocation.
-  const canonical = fs.realpathSync(read('git', ['config', '--local', '--get', policy(cwd).canonicalKey], cwd));
-  const root = path.join(path.dirname(canonical), 'agent-workspaces', 'plugins', pluginName);
-  if (isPluginRoot(root)) return root;
-  throw Error(`Plugin checkout unavailable at ${root}. Set ${pluginRootVariable} to a local agent-workspaces checkout.`);
-}
-
 function run(executable, args, cwd, env = process.env) {
   console.log(`Local check: ${path.basename(executable)} ${args.join(' ')}`);
   const result = spawnSync(executable, args, {cwd, env, stdio: 'inherit', shell: false});
@@ -332,9 +300,6 @@ async function main([baseSha, headSha, ...extra]) {
   run('git', ['diff', '--check', baseSha, headSha], cwd);
   const plan = planMainChecks(changedPaths, {before: readMainCheckSnapshot(cwd, baseSha), after: readMainCheckSnapshot(cwd, headSha)});
   console.log(JSON.stringify({mainChecks: plan}));
-  const testEnvironment = plan.requiresPluginCheckout
-    ? {...process.env, [pluginRootVariable]: resolvePluginCheckout(cwd)}
-    : process.env;
   if (plan.tests.length || plan.dependencies || plan.coordination) run('npm', ['run', 'check:dependencies'], cwd);
   for (const file of plan.syntax) run(process.execPath, ['--check', file], cwd);
   // Resolve the hosted packaging input before running any affected suites.
@@ -349,7 +314,7 @@ async function main([baseSha, headSha, ...extra]) {
   for (const directory of plan.testPackages) {
     run('npm', ['ci', '--prefix', directory, '--include=dev', '--ignore-scripts', '--prefer-offline', '--no-audit', '--no-fund'], cwd);
   }
-  for (const file of plan.tests) run(file.endsWith('.sh') ? 'bash' : process.execPath, [file], cwd, testEnvironment);
+  for (const file of plan.tests) run(file.endsWith('.sh') ? 'bash' : process.execPath, [file], cwd);
   if (plan.coordination) run('npm', ['run', 'test:git-guard'], cwd);
   console.log(`Local main checks passed for ${headSha}: ${plan.tests.length} affected suites`);
 }

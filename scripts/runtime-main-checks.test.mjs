@@ -67,15 +67,6 @@ test('test helper imports and fixture URLs select the real consumer without runt
   assert.deepEqual(plan(['tests/fixtures/helper.mjs'], files).tests, ['tests/rows.test.mjs']);
 });
 
-test('only selected candidate suites require the plugin checkout', () => {
-  const suite = 'tests/plugin.test.mjs';
-  const before = snapshot({...source, [suite]: "import './test-layout.mjs';", 'tests/test-layout.mjs': 'export {};'});
-  assert.equal(plan([module], before).requiresPluginCheckout, false);
-  assert.equal(plan([suite], before).requiresPluginCheckout, true);
-  const after = new Map(before).set(suite, 'export {};');
-  assert.equal(plan([suite], before, after).requiresPluginCheckout, false);
-});
-
 test('text readers do not inherit imports of the source they inspect', () => {
   const files = snapshot({...source,
     'tests/text-only.test.mjs': "readFile(new URL('../host-runtime/scripts/consumer.mjs', import.meta.url));",
@@ -87,7 +78,7 @@ test('text readers do not inherit imports of the source they inspect', () => {
 test('maintainer prose and ignore policy need only diff checks; changed tests run once', () => {
   assert.deepEqual(plan(['AGENTS.md', 'docs/runtime-ci.md', 'SECURITY.md', '.gitignore'], snapshot({})),
     {syntax: [], tests: [], dependencies: false, testPackages: [], coordination: false,
-      requiresPluginCheckout: false, reasons: {}});
+      reasons: {}});
   const result = plan([unit, module], snapshot(source));
   assert.deepEqual(result.tests, [consumerTest, unit]);
   assert.deepEqual(result.testPackages, []);
@@ -265,64 +256,13 @@ function mainCliFixture(t, name = '') {
   return {directory, git, write, commit, marker, invoke};
 }
 
-test('local checks resolve the plugin from a linked worktree and validate explicit paths before running suites', t => {
-  const {directory, git, write, commit, invoke} = mainCliFixture(t, 'agent-workspaces-runtime');
-  const policy = fs.readFileSync(path.join(root, 'git-coordination.json'), 'utf8');
-  write('git-coordination.json', policy);
-  git('config', '--local', JSON.parse(policy).canonicalKey, directory);
-  write('tests/test-layout.mjs', 'export const pluginDirectory = process.env.TRELIO_AGENT_WORKSPACES_PLUGIN_ROOT;');
-  write('tests/fixtures/plugin.mjs', "export {pluginDirectory} from '../test-layout.mjs';");
-  write('tests/plugin.test.mjs', `import '../${module}'; import fs from 'node:fs';
-    import {pluginDirectory} from './fixtures/plugin.mjs';
-    fs.writeFileSync('.plugin-root', pluginDirectory);`);
-  const base = commit();
-  git('update-ref', 'refs/remotes/origin/main', base);
-  write(module, 'export const value = 2;');
-  const head = commit();
-  const parent = path.dirname(directory);
-  const worktree = path.join(parent, 'worktrees', 'task checkout');
-  fs.mkdirSync(path.dirname(worktree));
-  git('worktree', 'add', '--detach', worktree, head);
-  const env = {...process.env};
-  const variable = 'TRELIO_AGENT_WORKSPACES_PLUGIN_ROOT';
-  delete env[variable];
-  const sibling = path.join(parent, 'agent-workspaces');
-  const selectedRoot = path.join(worktree, '.plugin-root');
-  const dependencies = path.join(worktree, '.dependencies-ran');
-
-  const missing = invoke(base, head, env, worktree);
-  assert.equal(missing.status, 1, missing.stderr);
-  assert.match(missing.stderr, /TRELIO_AGENT_WORKSPACES_PLUGIN_ROOT/u);
-  assert.equal(fs.existsSync(dependencies), false);
-
-  function writePlugin(checkout) {
-    const plugin = path.join(checkout, 'plugins', 'trelio-agent-workspaces');
-    fs.mkdirSync(path.join(plugin, '.claude-plugin'), {recursive: true});
-    fs.mkdirSync(path.join(plugin, 'scripts'), {recursive: true});
-    fs.writeFileSync(path.join(plugin, '.claude-plugin', 'plugin.json'), '{"name":"trelio-agent-workspaces"}');
-    fs.writeFileSync(path.join(plugin, 'scripts', 'launch-trelio-node'), '');
-    return plugin;
+test('MCP entry points require the local bootstrap and signed package tests', () => {
+  const bootstrap = 'tests/trelio-mcp-bootstrap.test.mjs';
+  const signed = 'tests/trelio-hook-signed-chain.test.mjs';
+  for (const file of ['fippo.mjs', 'mcp/scripts/trelio-host-runtime-loader.mjs']) {
+    const files = snapshot({[file]: 'export {};', [bootstrap]: 'export {};', [signed]: 'export {};' });
+    assert.deepEqual(plan([file], files).tests.sort(), [signed, bootstrap]);
   }
-  const siblingPlugin = writePlugin(sibling);
-  const automatic = invoke(base, head, env, worktree);
-  assert.equal(automatic.status, 0, automatic.stderr);
-  assert.equal(fs.readFileSync(selectedRoot, 'utf8'), siblingPlugin);
-
-  const explicit = path.join(parent, 'plugin checkout with spaces');
-  const explicitPlugin = writePlugin(explicit);
-  for (const providedPath of [explicit, explicitPlugin]) {
-    const result = invoke(base, head, {...env, [variable]: providedPath}, worktree);
-    assert.equal(result.status, 0, result.stderr);
-    assert.equal(fs.readFileSync(selectedRoot, 'utf8'), explicitPlugin);
-  }
-
-  fs.unlinkSync(selectedRoot);
-  fs.unlinkSync(dependencies);
-  const invalid = invoke(base, head, {...env, [variable]: path.join(parent, 'missing override')}, worktree);
-  assert.equal(invalid.status, 1, invalid.stderr);
-  assert.match(invalid.stderr, /Invalid TRELIO_AGENT_WORKSPACES_PLUGIN_ROOT/u);
-  assert.equal(fs.existsSync(dependencies), false);
-  assert.equal(fs.existsSync(selectedRoot), false);
 });
 
 test('real main CLI prepares a cold nested package before any suite and stops on a missing lock', t => {

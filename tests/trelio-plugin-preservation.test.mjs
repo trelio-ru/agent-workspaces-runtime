@@ -8,11 +8,13 @@ import test from "node:test";
 import { promisify } from "node:util";
 import { runStdioHost, runCodexMcpStdioHost } from "../host-runtime/scripts/trelio-remote-mcp.mjs";
 import { pluginDirectory } from "./test-layout.mjs";
+import { readMcpBootstrap } from "../host-runtime/scripts/trelio-mcp-bootstrap.mjs";
+import { fileURLToPath } from "node:url";
+const mcpRoot = fileURLToPath(new URL("../mcp", import.meta.url));
 import { retainLoadedCodexPluginInstallation, restoreRetainedCodexPluginInstallations, startLoadedCodexPluginPreservation,
-  readCodexPluginUpdateInventory, resolveInstalledCodexPluginBridge,
   validateCodexHookComponentRequirement, verifyCodexHookComponentIntegrity,
   inspectHumanCodexHookComponent, inspectBundledPlugin, startHumanCodexPluginPreservation, installCodexStandaloneMcp,
-  migrateHumanCodexHookComponent, readCodexPluginPublishedRef } from "../host-runtime/scripts/trelio-workspace.mjs";
+} from "../host-runtime/scripts/trelio-workspace.mjs";
 import { createHash } from "node:crypto";
 import { buildTrelioInstallationDiagnostic } from "../host-runtime/scripts/trelio-installation-diagnostic.mjs";
 
@@ -86,162 +88,18 @@ const humanMigrationFixture = async t => {
   return { ...f, config, configBytes, market, state, options };
 };
 
-test("updated human MCP installs missing hooks after initialize without blocking tools or touching trust", async t => {
-  const f = await humanMigrationFixture(t), input = new PassThrough(), output = new PassThrough();
-  let text = "", preservation, release;
-  const installing = new Promise(resolve => { release = resolve; });
-  f.state.beforeAdd = () => installing;
-  output.on("data", chunk => { text += chunk; });
-  const host = runStdioHost({ inputStream: input, outputStream: output, environment: f.options.environment,
-    legacyMcpMigration: async () => ({ status: "not_found" }), diagnosticReporter: { record() {}, close() {} },
-    handleMessage: async message => ({ jsonrpc: "2.0", id: message.id, result: {} }),
-    preservePlugin: () => {
-      assert.ok(text.includes('"id":1'), "migration starts AFTER native initialize was written");
-      preservation = startHumanCodexPluginPreservation({ ...f.options, onError: error => assert.fail(error) });
-      return preservation;
-    } });
-  try {
-    input.write('{"jsonrpc":"2.0","id":1,"method":"initialize"}\n');
-    await waitUntil(() => f.state.adds === 1);
-    input.write('{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n');
-    await waitUntil(() => text.includes('"id":2'));
-    release();
-    await preservation.ready;
-    assert.equal((await inspectHumanCodexHookComponent({ pluginDirectory: f.plugin,
-      environment: f.environment, execFileCommand: f.options.execFileCommand })).status, "ready");
-    assert.equal(await fs.readFile(f.config, "utf8"), f.configBytes);
-    assert.equal((await migrateHumanCodexHookComponent(f.options)).status, "ready");
-    assert.equal(f.state.adds, 1);
-  } finally { release(); input.end(); await host; }
-});
-
-test("parallel MCP migrations and lost native replies never install the same dependency twice", async t => {
+test("an old host never installs missing hook components or changes trust", async t => {
   const f = await humanMigrationFixture(t);
-  f.state.lostReply = true;
-  const results = await Promise.all([migrateHumanCodexHookComponent(f.options), migrateHumanCodexHookComponent(f.options)]);
-  assert.ok(results.some(row => row.status === "installed"));
-  assert.equal(f.state.adds, 1);
-  assert.equal(await fs.readFile(f.config, "utf8"), f.configBytes);
-  // An explicit later uninstall does not become an endless reinstall loop.
-  f.state.installed = [];
-  await fs.rm(f.component, { recursive: true });
-  assert.equal((await migrateHumanCodexHookComponent(f.options)).status, "installation_unconfirmed");
-  assert.equal(f.state.adds, 1);
-});
-
-test("default migration journal stays outside strict snapshot roots and both components remain retainable", async t => {
-  const f = await humanMigrationFixture(t), errors = [];
-  const options = { ...f.options, migrationDirectory: undefined,
-    hookRetentionDirectory: `${f.retentionDirectory}-human-hooks`, onError: error => errors.push(error) };
-  const lifetime = startHumanCodexPluginPreservation(options);
+  const lifetime = startHumanCodexPluginPreservation(f.options);
   try {
     await lifetime.ready;
-    assert.deepEqual(errors, []);
-    assert.equal(f.state.adds, 1);
-    const journals = await fs.readdir(`${f.retentionDirectory}-migration`);
-    assert.equal(journals.length, 1);
-    assert.match(journals[0], /^[a-f0-9]{64}$/u);
-    const attempt = JSON.parse(await fs.readFile(path.join(`${f.retentionDirectory}-migration`, journals[0], "attempt.json")));
-    assert.equal(attempt.state, "installed");
-    for (const [profile, retentionDirectory] of [["human", f.retentionDirectory], ["humanHooks", options.hookRetentionDirectory]]) {
-      assert.ok((await fs.readdir(retentionDirectory)).every(name => /^[a-f0-9]{64}$/u.test(name)));
-      await restoreRetainedCodexPluginInstallations({ profile, retentionDirectory });
-    }
-    // Descriptor key order cannot turn a later explicit uninstall into another
-    // install attempt when a main-only update reserializes equivalent metadata.
-    await fs.writeFile(path.join(f.plugin, "codex-hook-component.json"), JSON.stringify({
-      integritySha256: f.requirement.integritySha256, version: f.requirement.version, pluginId: f.requirement.pluginId,
-    }));
-    f.state.installed = [];
-    await fs.rm(f.component, { recursive: true });
-    assert.equal((await migrateHumanCodexHookComponent(options)).status, "installation_unconfirmed");
-    assert.equal(f.state.adds, 1);
+    assert.equal(f.state.adds, 0);
+    assert.equal(await fs.readFile(f.config, "utf8"), f.configBytes);
+    const component = await inspectHumanCodexHookComponent({
+      pluginDirectory: f.plugin, environment: f.environment, execFileCommand: f.options.execFileCommand,
+    });
+    assert.equal(component.status, "missing");
   } finally { await lifetime.close(); }
-});
-
-test("unknown installation outcome remains read-only after process restart", async t => {
-  const f = await humanMigrationFixture(t);
-  f.state.install = false;
-  f.state.lostReply = true;
-  assert.equal((await migrateHumanCodexHookComponent(f.options)).status, "installation_unconfirmed");
-  assert.equal((await migrateHumanCodexHookComponent({ ...f.options })).status, "installation_unconfirmed");
-  assert.equal(f.state.adds, 1);
-});
-
-test("native add may prune main but the same retention engine restores its exact active files", async t => {
-  const f = await humanMigrationFixture(t);
-  const before = await fs.readFile(path.join(f.plugin, "codex-hook-component.json"));
-  f.state.beforeAdd = () => fs.rm(f.plugin, { recursive: true });
-  assert.equal((await migrateHumanCodexHookComponent(f.options)).status, "installed");
-  assert.deepEqual(await fs.readFile(path.join(f.plugin, "codex-hook-component.json")), before);
-  assert.equal(f.state.adds, 1);
-});
-
-test("Codex compatibility CLAUDE_PLUGIN_ROOT does not suppress a verified native Codex migration", async t => {
-  const f = await humanMigrationFixture(t);
-  f.options.environment.CLAUDE_PLUGIN_ROOT = f.plugin;
-  assert.equal((await migrateHumanCodexHookComponent(f.options)).status, "installed");
-  assert.equal(f.state.adds, 1);
-});
-
-test("foreign marketplace or unavailable CLI cannot create a native installation intent", async t => {
-  const f = await humanMigrationFixture(t);
-  assert.equal((await migrateHumanCodexHookComponent({ ...f.options, resolveExecutable: async () => null })).status, "cli_unavailable");
-  const execute = f.options.execFileCommand;
-  f.options.execFileCommand = async (command, args, options) => {
-    const response = await execute(command, args, options);
-    if (args[1] === "marketplace") {
-      const result = JSON.parse(response.stdout);
-      result.marketplaces[0].marketplaceSource.source = "https://example.invalid/foreign.git";
-      return { ...response, stdout: JSON.stringify(result) };
-    }
-    return response;
-  };
-  await assert.rejects(migrateHumanCodexHookComponent(f.options), /официального Git marketplace/u);
-  await assert.rejects(fs.lstat(path.join(f.options.migrationDirectory, "attempt.json")), { code: "ENOENT" });
-  assert.equal(f.state.adds, 0);
-});
-
-test("migration preserves disabled, modified, unknown and unpublished hook components", async t => {
-  for (const state of ["disabled", "version_mismatch", "invalid_component", "not_checked", "publication_pending"]) {
-    await t.test(state, async t => {
-      const f = await humanMigrationFixture(t);
-      if (["disabled", "version_mismatch", "invalid_component"].includes(state)) {
-        f.state.installed = [{ pluginId: f.requirement.pluginId, installed: true,
-          enabled: state !== "disabled", version: state === "version_mismatch" ? "0.2.0" : "0.1.0" }];
-      }
-      if (state === "not_checked") f.options.execFileCommand = async () => { throw Error("unavailable"); };
-      if (state === "publication_pending") f.options.readPublishedRef = async () => false;
-      assert.equal((await migrateHumanCodexHookComponent(f.options)).status, state);
-      assert.equal(f.state.adds, 0);
-      assert.equal(await fs.readFile(f.config, "utf8"), f.configBytes);
-    });
-  }
-});
-
-test("all other clients and legacy combined hooks stay outside Codex dependency migration", async t => {
-  for (const client of ["claude-code", "cursor", "antigravity", "foreign-root", "legacy", "opt-out"]) {
-    await t.test(client, async t => {
-      const f = await humanMigrationFixture(t);
-      if (client === "claude-code") f.options.environment.CLAUDE_CODE_ENTRYPOINT = "cli";
-      if (client === "cursor") f.options.entry = { ...f.options.entry, installedPath: path.join(f.root, "cursor/plugins/trelio") };
-      if (client === "antigravity") await fs.writeFile(path.join(f.plugin, "plugin.json"), '{"name":"trelio"}');
-      if (client === "foreign-root") f.options.environment.CODEX_HOME = path.join(f.root, "another-codex");
-      if (client === "legacy") await fs.writeFile(path.join(f.plugin, ".codex-plugin/plugin.json"), '{"hooks":"./hooks/hooks.json"}');
-      if (client === "opt-out") f.options.environment.TRELIO_WORKSPACE_DISABLE_AUTO_UPDATE = "1";
-      f.options.resolveExecutable = async () => assert.fail("foreign client must never discover/launch Codex");
-      assert.equal((await migrateHumanCodexHookComponent(f.options)).status, "not_applicable");
-      assert.equal(f.state.adds, 0);
-      assert.deepEqual(f.state.commands, []);
-    });
-  }
-});
-
-test("human hooks use the same exact immutable publication reader with the human official repository", async () => {
-  const observed = [];
-  assert.equal(await readCodexPluginPublishedRef({ profile: "humanHooks", version: "0.1.0",
-    readGit: async args => { observed.push(args); return { stdout: `${"a".repeat(40)}\trefs/tags/hooks-v0.1.0\n`, stderr: "" }; } }), true);
-  assert.deepEqual(observed[0].slice(-2), ["https://github.com/trelio-ru/agent-workspaces.git", "refs/tags/hooks-v0.1.0"]);
 });
 
 test("human hook inventory shares the strict verifier without another identity or legacy .git exceptions", async t=>{
@@ -344,8 +202,8 @@ const fixture = async (profile = "human") => {
 };
 
 // Start the actual two stdio lanes against one disposable Codex profile.
-// Only native discovery and Git transport are simulated. The loader comes
-// from the real cross-repository contract, normalized to Git blob bytes.
+// The original installed manifest is a migration input. The replacement
+// loader must come from the runtime itself without network or Git calls.
 const automaticCodexFixture = async t => {
   const f = await fixture();
   t.after(() => fs.rm(f.root, { recursive: true, force: true }));
@@ -362,28 +220,19 @@ const automaticCodexFixture = async t => {
   const manifest = JSON.parse(await fs.readFile(path.join(pluginDirectory, ".codex-plugin/plugin.json"), "utf8"));
   await fs.writeFile(path.join(f.plugin, ".codex-plugin/plugin.json"), JSON.stringify({ ...manifest,
     version: f.environment.TRELIO_PLUGIN_VERSION }));
-  const state = { mirrors: [], source: "https://trelio.ru/downloads/codex/agent-workspaces.git" };
+  const state = { reads: 0, source: "https://trelio.ru/downloads/codex/agent-workspaces.git" };
   const configDirectory = path.join(f.root, "private", "Fippo");
   const options = { ...f, configDirectory, resolveExecutable: async () => "fixture-codex",
-    fetchPublic: async () => { throw new Error("GitHub unreachable"); },
     execFileCommand: async (_file, args) => ({ stdout: JSON.stringify(args[1] === "marketplace"
       ? { marketplaces: [{ name: "trelio-plugins", marketplaceSource: { sourceType: "git", source: state.source },
           root: marketplace }] }
       : { installed: [{ pluginId: id, installed: true, enabled: true, version: f.environment.TRELIO_PLUGIN_VERSION }] }) }),
-    readGit: async (args, { env, signal, cwd }) => {
-      assert.ok(cwd.startsWith(configDirectory + path.sep));
-      assert.equal(env.GIT_ALLOW_PROTOCOL, "https");
-      assert.equal(env.GIT_TERMINAL_PROMPT, "0");
-      if (args[0] === "init") return;
-      if (args.includes("fetch")) {
-        state.mirrors.push(args.at(-2));
-        return state.fetch?.(signal);
-      }
-      assert.equal(args[0], "cat-file");
-      const prefix = "1a4c82665799762890131b5f10fb903f58938b75:plugins/trelio-agent-workspaces/";
-      assert.ok(args[2].startsWith(prefix));
-      const bytes = await fs.readFile(path.join(pluginDirectory, args[2].slice(prefix.length)), "utf8");
-      return { stdout: Buffer.from(state.corrupt ? "changed" : bytes.replaceAll("\r\n", "\n")) };
+    readBootstrap: async signal => {
+      state.reads++;
+      await state.beforeRead?.(signal);
+      const files = await readMcpBootstrap();
+      if (state.corrupt) files[0][1][0] ^= 1;
+      return files;
     } };
   const start = (codexProfile = "remote") => {
     const life = startHumanCodexPluginPreservation({ ...options, codexProfile });
@@ -393,28 +242,20 @@ const automaticCodexFixture = async t => {
   return { config, original, configDirectory, state, options, start };
 };
 
-test("Codex accepts only the pinned public bootstrap without Git and refuses changed bytes", async t => {
+test("Codex installs the runtime bootstrap offline and rejects changed bytes", async t => {
   for (const tamper of [true, false]) {
-    const { config, original, options, start, state } = await automaticCodexFixture(t);
-    const requested = new Set();
-    options.fetchPublic = async (url, init) => {
-      assert.equal(init.credentials, "omit");
-      assert.equal(init.redirect, "error");
-      assert.equal(init.headers, undefined);
-      const prefix = "https://raw.githubusercontent.com/trelio-ru/agent-workspaces/"
-        + "1a4c82665799762890131b5f10fb903f58938b75/plugins/trelio-agent-workspaces/scripts/";
-      assert.ok(url.startsWith(prefix));
-      const name = url.slice(prefix.length);
-      requested.add(name);
-      const content = await fs.readFile(path.join(pluginDirectory, "scripts", name), "utf8");
-      return new Response(content.replaceAll("\r\n", "\n") + (tamper ? " " : ""));
-    };
+    const { config, original, start, state } = await automaticCodexFixture(t);
+    state.corrupt = tamper;
     await start("unified").ready;
-    assert.equal(requested.size, 4);
-    assert.deepEqual(state.mirrors, []);
+    assert.equal(state.reads, 1);
     const actual = await fs.readFile(config, "utf8");
     if (tamper) assert.equal(actual, original);
-    else assert.match(actual, /enabled = false/u);
+    else {
+      const loader = JSON.parse(actual.match(/^args = (.*)$/mu)[1])[0];
+      for (const [name, bytes] of await readMcpBootstrap()) {
+        assert.deepEqual(await fs.readFile(path.join(path.dirname(path.dirname(loader)), name)), bytes);
+      }
+    }
   }
 });
 
@@ -422,10 +263,7 @@ test("Codex migrates once after initialize, without blocking MCP or changing the
   const { config, original, state, options, start } = await automaticCodexFixture(t);
   let release;
   const gate = new Promise(resolve => { release = resolve; });
-  state.fetch = async () => {
-    if (state.mirrors.length === 1) throw new Error("DNS unavailable");
-    await gate;
-  };
+  state.beforeRead = async () => gate;
   const input = new PassThrough(), output = new PassThrough(), frames = [];
   output.on("data", bytes => frames.push(JSON.parse(bytes)));
   let first;
@@ -437,7 +275,7 @@ test("Codex migrates once after initialize, without blocking MCP or changing the
     } });
   try {
     input.write('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}\n');
-    await waitUntil(() => state.mirrors.length === 2);
+    await waitUntil(() => state.reads === 1);
     const second = start("remote");
     input.write('{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n');
     await waitUntil(() => frames.some(frame => frame.id === 2 && frame.result));
@@ -457,8 +295,7 @@ test("Codex migrates once after initialize, without blocking MCP or changing the
     await fs.access(loader);
     await start().ready;
     assert.equal(await fs.readFile(config, "utf8"), updated);
-    assert.deepEqual(state.mirrors, ["https://fippo.to", "https://fippo.ru"].map(
-      origin => origin + "/downloads/codex/agent-workspaces.git"));
+    assert.equal(state.reads, 1);
   } finally {
     release();
     input.end();
@@ -480,7 +317,7 @@ test("the running unified launcher upgrades only its own intact direct profile, 
     try {
       if (branded) process.env.FIPPO_MCP_NAMES = "1";
       else delete process.env.FIPPO_MCP_NAMES;
-      installed = await installCodexStandaloneMcp({ shellRoot: pluginDirectory, configDirectory, configPath });
+      installed = await installCodexStandaloneMcp({ shellRoot: mcpRoot, configDirectory, configPath });
     } finally {
       if (previous === undefined) delete process.env.FIPPO_MCP_NAMES;
       else process.env.FIPPO_MCP_NAMES = previous;
@@ -490,7 +327,7 @@ test("the running unified launcher upgrades only its own intact direct profile, 
       TRELIO_PLUGIN_VERSION: "3.2.3", ...(branded && { FIPPO_MCP_NAMES: "1" }) };
     const start = (extra = {}, codexProfile = "unified") => {
       const life = startHumanCodexPluginPreservation({ environment: { ...environment, ...extra }, codexProfile,
-        configDirectory, fetchPublic: () => assert.fail("automatic rename should be local") });
+        configDirectory, readBootstrap: () => assert.fail("automatic rename should be local") });
       t.after(() => life.close());
       return life;
     };
@@ -501,7 +338,7 @@ test("the running unified launcher upgrades only its own intact direct profile, 
     await fs.writeFile(configPath, old);
     for (const life of [start({ TRELIO_WORKSPACE_DISABLE_AUTO_UPDATE: "1" }), start({ CLAUDE_CODE_ENTRYPOINT: "cli" }),
       start({ FIPPO_CODEX_APP_HISTORY: "1" }), start({}, "fippo"), start({}, "app-compat"),
-      start({ TRELIO_PLUGIN_ROOT: pluginDirectory })]) await life.ready;
+      start({ TRELIO_PLUGIN_ROOT: mcpRoot })]) await life.ready;
     await start().close();
     assert.equal(await fs.readFile(configPath, "utf8"), old);
     const writer = t.mock.method(fs, "rename", fs.rename);
@@ -523,7 +360,7 @@ test("the running unified launcher upgrades only its own intact direct profile, 
 
 test("automatic Codex migration preserves refusals, edited config and the existing launcher on failure", async t => {
   for (const reason of ["disabled", "absent", "foreign", "opt-out", "other-client", "conflict",
-    "corrupt", "offline", "user-edit", "native-update", "shutdown"]) {
+    "corrupt", "unreadable", "user-edit", "native-update", "shutdown"]) {
     await t.test(reason, async t => {
       const { config, original, configDirectory, state, options, start } = await automaticCodexFixture(t);
       let expected = original;
@@ -535,10 +372,10 @@ test("automatic Codex migration preserves refusals, edited config and the existi
       if (reason === "conflict") expected += '[mcp_servers.trelio-runtime]\ncommand = "custom"\n';
       await fs.writeFile(config, expected);
       state.corrupt = reason === "corrupt";
-      state.fetch = async signal => {
-        if (reason === "offline") throw new Error("offline");
+      state.beforeRead = async signal => {
+        if (reason === "unreadable") throw new Error("unreadable");
         if (reason === "user-edit") {
-          expected += "# edited during download\n";
+          expected += "# edited during installation\n";
           await fs.writeFile(config, expected);
         }
         if (reason === "native-update") {
@@ -550,14 +387,14 @@ test("automatic Codex migration preserves refusals, edited config and the existi
       };
       const life = start();
       if (reason === "shutdown") {
-        await waitUntil(() => state.mirrors.length === 1);
+        await waitUntil(() => state.reads === 1);
         await life.close();
       }
       await life.ready;
       assert.equal(await fs.readFile(config, "utf8"), expected);
       const staged = ["user-edit", "native-update"].includes(reason);
-      const count = reason === "offline" ? 2 : (staged || ["corrupt", "shutdown"].includes(reason)) ? 1 : 0;
-      assert.equal(state.mirrors.length, count);
+      const count = staged || ["unreadable", "corrupt", "shutdown"].includes(reason) ? 1 : 0;
+      assert.equal(state.reads, count);
       const remaining = await fs.readdir(path.join(configDirectory, "native-clients/codex"))
         .catch(error => { if (error.code !== "ENOENT") throw error; return []; });
       assert.ok(remaining.every(name => staged && name === "shells"));

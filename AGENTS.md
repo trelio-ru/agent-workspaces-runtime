@@ -18,22 +18,15 @@ Compare consumer start times to the actual producer when checking inputs.
 
 ## Назначение репозитория
 
-Этот публичный репозиторий – канонический источник generic Trelio host runtime.
-Устанавливаемая stable plugin shell живёт отдельно в
-[`trelio-ru/agent-workspaces`](https://github.com/trelio-ru/agent-workspaces).
-
-В этот репозиторий входят только:
-
-- `host-runtime/**` – bridge, lifecycle hook implementation, local MCP и общие
-  security/runtime primitives;
-- `scripts/build-host-runtime-package.mjs` – deterministic unsigned package
-  builder; production signing и activation принадлежат backend Trelio;
-- runtime и cross-repository compatibility tests;
-- runtime CI и документация.
-
-Marketplace manifests, plugin hooks, launchers, loader/verifier, skills и assets
-сюда не копируются. Provider-specific runtimes, backend, signing keys и production
-publication tooling также остаются вне этого публичного репозитория.
+Здесь находятся исходники MCP Fippo, публичный вход `fippo.mjs`,
+проверяющий загрузчик `mcp/scripts/`, подписываемый код `host-runtime/`,
+сборщик, тесты и CI. Выпускай их из одного SHA. В пакете загрузчик хранится
+как данные установщика. Нельзя запускать код рантайма из checkout.
+При его изменении сверь отпечаток установщика и проверь [старт после паузы](docs/mcp-startup.md).
+Не устанавливай компоненты из marketplace и не требуй старый репозиторий
+для тестов. Исторические идентификаторы, разбор манифестов и удержание
+уже загруженных файлов нужны для миграции, старых карточек и открытых чатов.
+Подпись, активация и ключи остаются на стороне Fippo.
 
 ## Общие правила
 
@@ -2419,7 +2412,8 @@ namespace команд и URI карточек доступны старым к�
   После initialize официального плагина с native MCP переноси активное подключение
   в фоне через тот же установщик. Сверяй профиль, загруженное дерево и включение
   в Codex. Исторический адрес зеркала нужен только для чтения старой настройки.
-  Загружай файлы точного коммита из публичного исходника или зеркал Fippo.
+  При переходе бери загрузчик из подписанного пакета. Не запрашивай
+  исходники на GitHub или в зеркале из работающего MCP.
   До установки сверь SHA-256 комплекта с закреплённым в рантайме.
   Проверяй параллельный запуск, отмену, смену конфигурации, отказ загрузки
   и сохранность старых карточек. Не меняй чужой config, hook trust и admission.
@@ -2649,8 +2643,7 @@ namespace команд и URI карточек доступны старым к�
   preserve the v1 envelope's 100-record ceiling and verify the actual packaged
   loader chain, not only source imports.
 - `host-runtime/scripts/report-context-budget.mjs` – maintainer-only report и не
-  входит в package. Он принимает exact plugin checkout через `--plugin-root` либо
-  `TRELIO_AGENT_WORKSPACES_PLUGIN_ROOT`; plugin source не vendored.
+  входит в package. Измеряй прямой MCP без чтения старого каталога.
 - Исходные args, checkpoint binding и search selection исполняются по
   [контракту](docs/agent-workspace-runtime.md#исходные-аргументы-local-continuation).
   Проверяй код отказа и в JSON-RPC, и в диагностике. Сохраняй границу
@@ -2681,12 +2674,9 @@ namespace команд и URI карточек доступны старым к�
   aliases. Unsupported operation возвращает безопасный recovery к exact
   `action.arguments` до registry/process access; произвольный вход не отражается.
   Подсказки добавляются только ошибкам, а обычный context budget не увеличивается.
-- Cross-repository tests используют реальный plugin checkout.
-  Загружай его в каждом задании с `trelio-plugin-preservation`, включая
-  Windows ARM64. Тест перехода Codex читает манифест и загрузчики плагина.
-  CI checkout является read-only input и
-  не попадает в package. При независимом выпуске оболочки проверяй текущий и
-  исторический manifest по [контракту CI](docs/runtime-ci.md#exact-tag-verification).
+- Проверяй переход со старых установок на локальной fixture
+  `tests/test-layout.mjs`, включая Windows ARM64. Подписанный установщик
+  сверяй с реальным `mcp/scripts/` и собственным отпечатком.
 - Search discovery и ordinary list/refinement имеют разные корпуса. Matching,
   list predicates и ranking генерируются из backend; parity проверяется реальным
   local provider, включая raw-leaf score, child locator, archives и pagination.
@@ -2928,10 +2918,8 @@ after the browser closes. Keep browser operations and assertions single-run.
   disabled, checks hosted-mode refusals, and verifies current-call proof in
   the signed package with an independent paired Claude session fixture.
 - Search pacing parity executes the actual provider controllers from one immutable public revision; all CI lanes pin that same source, and controller names follow its declared API. Never skip parity or copy snippets after provider drift.
-- `git:integrate` сам находит соседний plugin checkout от канонического main.
-  Для отдельной ветки или прямого запуска проверок из task worktree передавай
-  `TRELIO_AGENT_WORKSPACES_PLUGIN_ROOT`. Неверный override отклоняется до тестов
-  интеграции. [Контракт](docs/runtime-ci.md#runtime-checks).
+- Для CI и интеграции используй загрузчик проверяемого SHA.
+  [Контракт](docs/runtime-ci.md#ordinary-integration-inputs).
 
 - Windows retention claim: bounded sharing retries before acquisition, during an unacquired atomic directory scan, and for removal of the same empty atomic claim. Private validation and protected operations never replay. See [mirror retention](docs/agent-workspace-runtime.md#mirror-retention).
 - Concurrent plugin-retention tests await both real publication finalizers before the next prune; file visibility alone is not completed verification. Keep EPERM/access-denial and observed-deletion cases separate.

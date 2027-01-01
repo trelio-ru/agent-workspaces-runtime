@@ -5,7 +5,6 @@ import { handleLocalMcpMessage } from "../host-runtime/scripts/trelio-remote-mcp
 
 import {
   CONTEXT_TOKENIZER,
-  LOCAL_COMPANY_CONTEXT_PATH,
   PLUGIN_CONTEXT_BUDGET_LIMITS,
   PLUGIN_CONTEXT_TOKEN_LIMITS,
   TASK_RUN_REQUIRED_SKILL_PATHS,
@@ -15,7 +14,6 @@ import {
   sumMeasurements,
   formatPluginContextBudgetReport,
 } from "../host-runtime/scripts/report-context-budget.mjs";
-import { pluginDirectory } from "./test-layout.mjs";
 
 test("offline o200k counts Russian, Latin and literal special markers independently of byte heuristics", () => {
   // Проверенные в OpenAI tiktoken контрольные векторы: изменение зависимости,
@@ -70,8 +68,8 @@ test("both local proposal descriptors keep all account languages inside the exis
   }
 });
 
-test("typical task Run plugin context stays inside explicit regression ceilings", async () => {
-  const report = await buildPluginContextBudgetReport({ pluginRoot: pluginDirectory });
+test("typical MCP task Run context stays inside explicit regression ceilings", async () => {
+  const report = await buildPluginContextBudgetReport();
   const { layers, scenarios } = report;
 
   assert.equal(report.schemaVersion, 1);
@@ -94,10 +92,11 @@ test("typical task Run plugin context stays inside explicit regression ceilings"
     layers.requiredSkillFiles.map((file) => file.source),
     TASK_RUN_REQUIRED_SKILL_PATHS,
   );
-  assert.ok(
-    !TASK_RUN_REQUIRED_SKILL_PATHS.includes(LOCAL_COMPANY_CONTEXT_PATH),
-    "Ordinary company task Runs must not load the local-company provider manual",
-  );
+  assert.equal(report.dimensions.requiredTaskRunSkillFiles, 0);
+  assert.equal(report.dimensions.proposalBundleSkillFiles, 0);
+  assert.equal(layers.workerSkill.bytesUtf8, 0);
+  assert.ok(layers.localMcpInstructions.tokensO200kBase > 0);
+  assert.ok(layers.runtimeAgents.tokensO200kBase > 0);
 
   assert.ok(
     layers.runtimeAgents.bytesUtf8 <= PLUGIN_CONTEXT_BUDGET_LIMITS.runtimeAgentsBytes,

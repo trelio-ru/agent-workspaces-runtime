@@ -20,7 +20,6 @@ permissions:
   actions: read
 
 env:
-  TRELIO_AGENT_WORKSPACES_PLUGIN_ROOT: ${{ github.workspace }}/_contracts/agent-workspaces/plugins/trelio-agent-workspaces
   TRELIO_AGENT_SKILLS_ROOT: ${{ github.workspace }}/_contracts/agent-skills
 
 jobs:
@@ -258,13 +257,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
-      # The Codex migration fixture reads the actual plugin manifest and
-      # launchers. The Windows worker artifact contains only native binaries.
-      - name: Check out plugin contract
-        uses: actions/checkout@v4
-        with:
-          repository: trelio-ru/agent-workspaces
-          path: _contracts/agent-workspaces
       - uses: actions/download-artifact@v4
         with:
           name: ${{ needs.windows-private-build.outputs.artifact }}
@@ -315,8 +307,6 @@ jobs:
         with:
           ref: ${{ github.sha }}
 
-      # Cross-repository tests consume the real stable shell. The checkout is
-      # read-only test input and is never copied into a runtime package.
       - uses: actions/download-artifact@v4
         with:
           name: ${{ needs.windows-private-build.outputs.artifact }}
@@ -328,12 +318,6 @@ jobs:
           repository: trelio-ru/agent-skills
           ref: 101dbe178690d40e1685b511f0a72787133762a2
           path: _contracts/agent-skills
-
-      - name: Check out plugin contract
-        uses: actions/checkout@v4
-        with:
-          repository: trelio-ru/agent-workspaces
-          path: _contracts/agent-workspaces
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -402,6 +386,9 @@ jobs:
           node tests/trelio-subscription-antigravity.test.mjs
           node tests/trelio-subscription-scheduler.test.mjs
           node tests/trelio-subscriptions.test.mjs
+          node tests/trelio-mcp-startup-budget.test.mjs
+          node tests/trelio-host-runtime-download.test.mjs
+          node tests/trelio-mcp-bootstrap.test.mjs
           node tests/trelio-host-runtime-entry.test.mjs
           node tests/trelio-hook-signed-chain.test.mjs
           node tests/trelio-host-runtime-recovery.test.mjs
@@ -468,12 +455,6 @@ jobs:
         with:
           name: ${{ needs.windows-private-build.outputs.artifact }}
           path: host-runtime/scripts/native-private-process/bin
-
-      - name: Check out plugin contract
-        uses: actions/checkout@v4
-        with:
-          repository: trelio-ru/agent-workspaces
-          path: _contracts/agent-workspaces
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -671,6 +652,12 @@ jobs:
         run: |
           node tests/trelio-runtime-proof-preparation.test.mjs
           node --test --test-name-pattern="first protected call" tests/trelio-runtime-session.test.mjs
+
+      - name: Verify standalone MCP startup and resume on Windows
+        run: |
+          node tests/trelio-mcp-startup-budget.test.mjs
+          node tests/trelio-host-runtime-download.test.mjs
+          node tests/trelio-mcp-bootstrap.test.mjs
 
       - name: Verify signed runtime hook through the complete Windows shell chain
         run: node tests/trelio-hook-signed-chain.test.mjs

@@ -92,7 +92,7 @@ test('the Intel host adapter checks physical hardware, runs every direct suite, 
   await runMacHost(context, workerArtifact, checks);
   assert.ok(output[0][2].includes('22.23.2'));
   assert.ok(output.some(row => row.includes('101dbe178690d40e1685b511f0a72787133762a2')));
-  assert.ok(output.some(row => row.includes('https://github.com/trelio-ru/agent-workspaces.git')));
+  assert.ok(!output.some(row => row.includes('https://github.com/trelio-ru/agent-workspaces.git')));
   assert.ok(output.some(row => row.includes('worktree:bootstrap')));
   assert.ok(output.some(row => row.includes('tests/fixtures/deepseek-native')));
   assert.ok(output.some(row => row.includes('check:dependencies')));
@@ -339,15 +339,13 @@ test('workflow connects the planner, exact attempt artifact verification and sel
   assert.match(workflow, /Run Windows hook timeout regressions\n        if: needs\.ci-plan\.outputs\.profile == 'full'/u);
   const windowsAcl = workflow.split('  windows-acl:\n')[1].split('  release-artifact:\n')[0];
   const windowsArm = workflow.split('  windows-native-arm:\n')[1].split('  git-main-guard:\n')[0];
-  // Every preservation fixture reads the real Codex manifest and pinned
-  // launcher. A checkout in a different matrix job cannot supply them.
+  // Старые чаты проверяет локальная fixture. Любая зависимость от
+  // прежнего репозитория в hosted jobs вновь разделит проверяемый SHA.
   for (const job of [host, windowsAcl, windowsArm]) {
-    const preservation = job.indexOf('node tests/trelio-plugin-preservation.test.mjs');
-    assert.ok(preservation >= 0, 'run plugin preservation on each host');
-    assert.match(job.slice(0, preservation),
-      /uses: actions\/checkout@\S+\s+with:\s+repository: trelio-ru\/agent-workspaces\s+path: _contracts\/agent-workspaces\s/u,
-      'check out the plugin in the same job before reading its manifest');
+    assert.match(job, /node tests\/trelio-plugin-preservation\.test\.mjs/u);
+    assert.doesNotMatch(job, /repository: trelio-ru\/agent-workspaces\s/u);
   }
+  for (const job of [host, windowsAcl]) assert.match(job, /node tests\/trelio-mcp-bootstrap\.test\.mjs/u);
   // Run every layer directly on both desktop OS families. A new timer
   // test alone would miss the private file and stdio behavior of the drain.
   for (const section of [host, windowsAcl]) {

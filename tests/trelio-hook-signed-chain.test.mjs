@@ -120,14 +120,37 @@ test("stable loader reaches the signed package for legacy hooks, Codex diagnosti
       // builds and verifies actual runtime source, rather than replacing the
       // stable loader with a child-process stub as launcher-only tests do.
       const installed = await runProcess(process.execPath, [
-        path.join(pluginDirectory, "scripts/trelio-host-runtime-loader.mjs"), "__update",
+        fileURLToPath(new URL("../mcp/scripts/trelio-host-runtime-loader.mjs", import.meta.url)), "__update",
       ], environment);
       assert.equal(installed.code, 0, installed.stderr);
+      // Из checkout рантайма доступны только fippo.mjs и mcp/scripts.
+      // Настоящий подписанный установщик должен вернуть рабочие регистрации
+      // для обоих клиентов без marketplace, клиентских манифестов и hooks.
+      if (index === 0) for (const client of ["cursor", "antigravity"]) {
+        const cli = fileURLToPath(new URL("../fippo.mjs", import.meta.url));
+        const reply = await runProcess(process.execPath, [cli, "bridge", client, "install"], environment);
+        assert.equal(reply.code, 0, reply.stderr);
+        const { mcpServers } = JSON.parse(reply.stdout);
+        const remote = mcpServers.fippo, local = mcpServers["fippo-remote-skills"];
+        assert.equal(remote.args[0], local.args[0]);
+        assert.deepEqual(remote.args.slice(1), ["mcp", "--desktop-oauth", client]);
+        assert.deepEqual(local.args.slice(1), ["mcp"]);
+        for (const server of [remote, local]) {
+          assert.deepEqual(server.env, { FIPPO_MCP_NAMES: "1", ...(client === "antigravity" && { TRELIO_WORKSPACE_CLIENT_PROFILE: client }) });
+          const request = { jsonrpc: "2.0", id: 9, method: "initialize", params: {
+            protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: client, version: "1" },
+          } };
+          const init = await runProcess(server.command, server.args, { ...environment, ...server.env },
+            JSON.stringify(request) + "\n");
+          assert.equal(init.code, 0, init.stderr);
+          assert.ok(JSON.parse(init.stdout).result?.serverInfo, init.stdout);
+        }
+      }
       // Qualify the native bootstrap against the actual signed package too.
       // Source-only imports would miss a renamed/omitted entry or the frozen
       // package inventory ceiling. Loading exports must not request OAuth.
       const nativeInstall = await runProcess(process.execPath, [
-        path.join(pluginDirectory, "scripts/trelio-host-runtime-loader.mjs"), "bridge", "deepseek", "install",
+        fileURLToPath(new URL("../mcp/scripts/trelio-host-runtime-loader.mjs", import.meta.url)), "bridge", "deepseek", "install",
       ], environment);
       assert.equal(nativeInstall.code, 0, nativeInstall.stderr);
       const nativeDirectory = JSON.parse(nativeInstall.stdout).bundleDirectory;
@@ -198,7 +221,7 @@ test("stable loader reaches the signed package for legacy hooks, Codex diagnosti
               '[plugins."trelio-agent-workspaces@trelio-plugins"]\nenabled = false\n');
           }
           const standalone = await runProcess(process.execPath, [
-            path.join(pluginDirectory, "scripts/trelio-host-runtime-loader.mjs"), "bridge", "codex", "install",
+            fileURLToPath(new URL("../mcp/scripts/trelio-host-runtime-loader.mjs", import.meta.url)), "bridge", "codex", "install",
           ], { ...environment, CODEX_HOME: codexHome });
           assert.equal(standalone.code, 0, standalone.stderr);
           const { configurationPath, diagnosticCommand, serverName, compatibilityServerNames } = JSON.parse(standalone.stdout);
@@ -357,7 +380,7 @@ test("stable loader reaches the signed package for legacy hooks, Codex diagnosti
         for (const key of ["CODEX_THREAD_ID", "CLAUDE_PLUGIN_ROOT", "PLUGIN_ROOT",
           "CLAUDE_CODE_REMOTE", "CLAUDE_CODE_REMOTE_SESSION_ID"]) delete env[key];
         const install = await runProcess(process.execPath, [
-          path.join(pluginDirectory, "scripts/trelio-host-runtime-loader.mjs"), "bridge", "claude", "install",
+          fileURLToPath(new URL("../mcp/scripts/trelio-host-runtime-loader.mjs", import.meta.url)), "bridge", "claude", "install",
         ], env);
         assert.equal(install.code, 0, install.stderr);
         assert.equal(JSON.parse(install.stdout).restartRequired, true);
@@ -576,7 +599,7 @@ test("stable loader keeps the previous signed runtime across an interrupted upgr
   const cache = path.join(resolveWorkspaceBridgeConfigDirectory({ environment, homeDirectory: home }), "host-runtimes");
   const launch = async (expected, name) => {
     const result = await runProcess(process.execPath, [
-      path.join(pluginDirectory, "scripts/trelio-host-runtime-loader.mjs"), "mcp", "--generic", "local",
+      fileURLToPath(new URL("../mcp/scripts/trelio-host-runtime-loader.mjs", import.meta.url)), "mcp", "--generic", "local",
     ], environment, JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize",
       params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "fixture", version: "1" } } }) + "\n");
     assert.equal(result.code, 0, result.stderr);

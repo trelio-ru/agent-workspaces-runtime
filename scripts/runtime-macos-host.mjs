@@ -46,11 +46,10 @@ export function macHostTests(workflow, tests) {
   // omitted by the adapter while still receiving a successful job receipt.
   const steps = [...(block ?? '').matchAll(/^      (?:- |  )(?:uses|run): (.+)$/gmu)].map(match => match[1]);
   const reviewed = ['actions/checkout@v4', 'actions/download-artifact@v4', 'actions/checkout@v4',
-    'actions/checkout@v4', 'actions/setup-node@v4', ...setup.map(step => step.join(' ')), '|', '|'];
+    'actions/setup-node@v4', ...setup.map(step => step.join(' ')), '|', '|'];
   if (!rows || !block.includes('node-version: ' + nodeVersion + '\n')
     || steps.length !== reviewed.length || steps.some((step, index) => step !== reviewed[index])
     || !block.includes('repository: trelio-ru/agent-skills\n          ref: ' + skillsRef + '\n')
-    || !block.includes('repository: trelio-ru/agent-workspaces\n          path: _contracts/agent-workspaces\n')
     || !block.trimEnd().endsWith([
       'node scripts/build-host-runtime-package.mjs --runtime-version 0.0.0 --output "$RUNNER_TEMP/runtime-a.skillpkg"',
       'node scripts/build-host-runtime-package.mjs --runtime-version 0.0.0 --output "$RUNNER_TEMP/runtime-b.skillpkg"',
@@ -73,8 +72,7 @@ export async function runMacHost({job, run, source, cwd, root, command}, workerA
   verifyHost();
   const suites = macHostTests(fs.readFileSync(path.join(source, '.github/workflows/runtime-tests.yml'), 'utf8'),
     fs.readdirSync(path.join(source, 'tests')));
-  const env = {RUNNER_TEMP: root, TRELIO_AGENT_SKILLS_ROOT: path.join(source, '_contracts/agent-skills'),
-    TRELIO_AGENT_WORKSPACES_PLUGIN_ROOT: path.join(source, '_contracts/agent-workspaces/plugins/trelio-agent-workspaces')};
+  const env = {RUNNER_TEMP: root, TRELIO_AGENT_SKILLS_ROOT: path.join(source, '_contracts/agent-skills')};
   const step = (program, ...args) => command(program, args, env);
   // Check the executable resolved by the isolated PATH: it is used by each
   // direct suite and by npm scripts, not necessarily the coordinator's Node.
@@ -89,9 +87,10 @@ export async function runMacHost({job, run, source, cwd, root, command}, workerA
   step('git', 'read-tree', 'HEAD');
   step('git', 'diff', '--quiet', '--no-ext-diff', '--no-textconv', 'HEAD', '--');
   await installWorker({cwd, root, source, run, workerArtifact});
-  // As in actions/checkout: a fixed provider commit and the stable shell's
-  // default HEAD. FETCH_HEAD freezes that exact revision for all test files.
-  for (const [repo, ref] of [['agent-skills', skillsRef], ['agent-workspaces', 'HEAD']]) {
+  // Единственный внешний контракт — точная ревизия общих навыков.
+  // Загрузчик и fixtures старых клиентов входят в проверяемый SHA.
+  {
+    const repo = 'agent-skills', ref = skillsRef;
     const dir = '_contracts/' + repo;
     step('git', 'init', '-q', dir);
     step('git', '-C', dir, 'fetch', '--quiet', '--no-tags', '--depth=1', 'https://github.com/trelio-ru/' + repo + '.git', ref);

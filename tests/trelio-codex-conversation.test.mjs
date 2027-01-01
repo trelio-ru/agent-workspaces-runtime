@@ -13,9 +13,9 @@ import { pathToFileURL } from 'node:url';
 import { readCodexConversationTitle, readCodexProjectFolder, readCodexBindingFolder, listCodexProjectFolders, createCodexFolderProject, syncRunCodexConversationTitle,resolveCodexExecutable,readWindowsCodexPackagePath,buildCodexEnvironment } from "../host-runtime/scripts/trelio-codex-conversation.mjs";
 import { protectLocalActionArguments } from "../host-runtime/scripts/trelio-local-context.mjs";
 import { createAgentEncryptionDevice, decryptCompanyPayload } from "../host-runtime/scripts/trelio-company-encryption.mjs";
-import { synchronizeRunCodexTitle, retainLoadedCodexPluginInstallation, migrateHumanCodexHookComponent,
+import { synchronizeRunCodexTitle, retainLoadedCodexPluginInstallation,
   inspectHumanCodexHookComponent, readCodexPluginUpdateInventory, startLoadedCodexPluginPreservation,
-  updateCodexPluginMarketplace, readCodexPluginPublishedRef } from "../host-runtime/scripts/trelio-workspace.mjs";
+} from "../host-runtime/scripts/trelio-workspace.mjs";
 import { confirmFolderChatBrowser } from "../host-runtime/scripts/trelio-codex-conversation.mjs";
 import http from 'node:http';
 import {randomUUID} from 'node:crypto';
@@ -432,7 +432,7 @@ test("actual Codex reads, writes and verifies the task and opens a card in the o
   }
 });
 
-test('actual Codex migrates an existing combined main to independent hooks without a manual companion install or trust write',
+test('actual Codex reads already installed legacy hooks without changing trust',
  {skip:!process.env.TRELIO_TEST_CODEX_CLI,timeout:120000},async t=>{
  const execute=promisify(execFile),executable=process.env.TRELIO_TEST_CODEX_CLI;
  const {root,remove}=await createNativeCodexFixtureDirectory(executable,'hook-migration-',10);
@@ -486,19 +486,16 @@ test('actual Codex migrates an existing combined main to independent hooks witho
    'fixture MUST start after a real combined-main upgrade with no companion installed');
  const retentionDirectory=path.join(root,'retention'),entry=await retainLoadedCodexPluginInstallation({
    loadedPluginDirectory:updated.installedPath,loadedPluginVersion:'3.2.5',retentionDirectory});
- const options={entry,environment:{...environment,TRELIO_PLUGIN_ROOT:updated.installedPath,TRELIO_PLUGIN_VERSION:'3.2.5'},
-   retentionDirectory,migrationDirectory:path.join(root,'migration'),resolveExecutable:async()=>executable,
-   readPublishedRef:args=>readCodexPluginPublishedRef({...args,readGit:async argv=>{
-     const value=await execute('git',argv,{cwd:root,env:environment,timeout:60_000});return {stdout:value.stdout,stderr:value.stderr};}})};
- const migrated=await migrateHumanCodexHookComponent(options);
- assert.equal(migrated.status,'installed',JSON.stringify({profile:entry.profile,version:entry.version,
-   cacheLeaf:path.basename(entry.installedPath),files:await fs.readdir(entry.installedPath)}));
+ // Только сам тест устанавливает старую fixture в изолированный профиль.
+ // Рантайм умеет сверить ранее установленный компонент и не добавляет его.
+ await native(['plugin','add','trelio-agent-workspaces-hooks@trelio-plugins','--json']);
+ const options={environment:{...environment,TRELIO_PLUGIN_ROOT:updated.installedPath,TRELIO_PLUGIN_VERSION:entry.version}};
  const inspect=()=>inspectHumanCodexHookComponent({pluginDirectory:updated.installedPath,environment:options.environment,
    execFileCommand:(_command,args,settings)=>execute(executable,args,{...settings,cwd:root})});
  const verified=await inspect();assert.equal(verified.status,'ready');
  const installed=await native(['plugin','list','--marketplace','trelio-plugins','--json']);
  assert.equal(installed.installed.filter(row=>row.name==='trelio-agent-workspaces-hooks'&&row.enabled).length,1);
- assert.equal((await migrateHumanCodexHookComponent(options)).status,'ready');
+ assert.equal((await inspect()).status,'ready');
  const config=await fs.readFile(path.join(home,'config.toml'),'utf8');
  assert.doesNotMatch(config,/trusted_hash|trusted_content_hash|bypass_hook_trust/u);
  const discovered=await new Promise((resolve,reject)=>{
@@ -547,7 +544,7 @@ test('actual Codex migrates an existing combined main to independent hooks witho
  const disabled=await native(['plugin','list','--marketplace','trelio-plugins','--json']);
  assert.equal(disabled.installed.find(row=>row.name==='trelio-agent-workspaces-hooks').enabled,false);
  await fs.rm(verified.installedPath,{recursive:true});
- assert.equal((await migrateHumanCodexHookComponent({...options,migrationDirectory:path.join(root,'fresh-migration')})).status,'disabled');
+ assert.equal((await inspect()).status,'disabled');
  });
 
 test('Windows Codex process environment retains only canonical public CMD discovery variables', () => {

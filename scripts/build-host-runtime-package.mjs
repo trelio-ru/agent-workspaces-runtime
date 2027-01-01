@@ -3,10 +3,8 @@
 /**
  * Builds the independently publishable Trelio host runtime package.
  *
- * The stable plugin loader and Node resolver stay in the plugin shell. Only
- * executable runtime implementation is copied into the signed package.
- * Codex migration obtains the pinned standalone launcher separately and
- * switches the verified profile without packaging or changing its hooks.
+ * The bootstrap travels as data in the signed installer. The package
+ * cannot select an unsigned entry point from a checkout or a marketplace.
  */
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -14,6 +12,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { isDirectModuleInvocation } from "../host-runtime/scripts/trelio-local-path.mjs";
+import { readMcpBootstrap, MCP_BOOTSTRAP_FILES } from "../host-runtime/scripts/trelio-mcp-bootstrap.mjs";
 import { buildAgentSkillPackage } from "../host-runtime/scripts/trelio-workspace.mjs";
 import { bundleHostRuntimeModules } from "./bundle-host-runtime-modules.mjs";
 import { bundleHostRuntimeCrypto } from "./bundle-host-runtime-crypto.mjs";
@@ -66,6 +65,19 @@ export const stageHostRuntime = async (stagingDirectory) => {
   }
 
   for (const entry of entries) {
+    if (entry.name === "trelio-mcp-bootstrap.mjs") {
+      // Комплект установщика входит под ту же подпись, что и рантайм.
+      // Встраиваем исходные байты как данные без импорта исполняемого
+      // загрузчика и без дополнительных записей в ограниченном v1-пакете.
+      const files = (await readMcpBootstrap()).map(([name, bytes]) => [name, bytes.toString("base64")]);
+      await fs.writeFile(path.join(targetScripts, entry.name), [
+        "export const MCP_BOOTSTRAP_FILES = " + JSON.stringify(MCP_BOOTSTRAP_FILES) + ";",
+        "const files = " + JSON.stringify(files) + ";",
+        'export const readMcpBootstrap = async () => files.map(([name, data]) => [name, Buffer.from(data, "base64")]);',
+        "",
+      ].join("\n"));
+      continue;
+    }
     if (entry.name === "trelio-company-encryption-v2.mjs") continue;
     if (entry.name === "trelio-company-encryption.mjs") {
       await fs.writeFile(path.join(targetScripts, entry.name), await bundleHostRuntimeCrypto());
