@@ -18,7 +18,8 @@ import { STANDALONE_ATTACHMENT_CACHE_BYTES, validateVisualStartupDiagnostic, vis
 import { visualAttachmentFormat, visualAudioFormat, normalizeVisualAttachmentFilePolicy, normalizeVisualAttachmentRedirectDomains, normalizeVisualPickerPaths, MAX_ATTACHMENT_BYTES } from './trelio-visual-browser.mjs';
 import { assertPrivatePathKind } from './trelio-workspace.mjs';
 import { snapshotVisualProfile, restoreVisualProfile, prepareVisualProfileStartup } from './trelio-visual-profile.mjs';
-import { acquireBrowserMailLock, BROWSER_PROFILE_LIMIT_ERROR, browserProfileTooLarge, chromiumHeadlessUserAgentSwitch, ProtectedBrowserMailAttempt } from './trelio-browser-session.mjs';
+import { acquireBrowserMailLock, BROWSER_PROFILE_LIMIT_ERROR, browserProfileTooLarge, chromiumHeadlessUserAgentSwitch, ProtectedBrowserMailAttempt,
+  browserCookieInventory, browserCookieTransition } from './trelio-browser-session.mjs';
 import { windowsPrivateWorkerOptions } from './trelio-hook-private-session.mjs';
 
 // The native grant can carry one digest for the original visual document.
@@ -615,7 +616,7 @@ export class ExtensionVisualBrowser {
   #manualWindowPresentation;
   #tail = Promise.resolve(); #deadline; #heartbeat; #terminal; #starting;
   #launchAbort = new AbortController(); #extensionReady = false;
-  #initialCookies; #nativeCookiesChanged = false;
+  #initialCookies; #nativeCookieChange;
   #cookies; #sessionCookies = []; #authHandshake = false; #authSnapshotSource;
   #replaceSessionCookies = false;
   #windowsClosed = false;
@@ -854,13 +855,6 @@ export class ExtensionVisualBrowser {
     const terms = target.searchParams.getAll(policy.parameter);
     return terms.length === 1 && terms[0] ? policy.parameter : undefined;
   }
-  // Chromium may enumerate identical cookies in a different order. Compare
-  // only this launch's private snapshots, never persist the digest or pass it
-  // to a provider. Native persistent-cookie changes arrive as a separate bit.
-  #cookieDigest() {
-    const values = this.#sessionCookies.map(cookie => JSON.stringify(cookie)).sort();
-    return crypto.createHash('sha256').update(JSON.stringify(values)).digest('hex');
-  }
   async #start(url, manual) {
     if (this.#child) return;
     if (this.singleAccountSession) this.#entryUrl = url;
@@ -894,8 +888,8 @@ export class ExtensionVisualBrowser {
     this.#startupStage = 'profile_restore';
     this.#cookies = visualCookieState({ origins: this.origins, domains: this.domains, profileAuthentication: this.profileAuthentication });
     this.#sessionCookies = this.#cookies.validate(snapshot?.sessionCookies ?? []);
-    this.#initialCookies = this.#cookieDigest();
-    this.#nativeCookiesChanged = false;
+    this.#initialCookies = browserCookieInventory(this.#sessionCookies);
+    this.#nativeCookieChange = undefined;
     this.#replaceSessionCookies = Object.hasOwn(snapshot || {}, 'sessionCookies');
     if (this.#closed || Date.now() >= this.lease.deadlineAt) throw fault('lease_expired');
     this.#directory = await createVisualLaunchDirectory(this.store.directory, windowsLaunchRoot);
@@ -954,7 +948,10 @@ export class ExtensionVisualBrowser {
             startupTrace?.mark('auth_received');
             try {
               this.#sessionCookies = this.#cookies.validate(value.cookies);
-              this.#nativeCookiesChanged ||= value.nativeCookiesChanged === true;
+              // Only a closed summary crosses the private socket. The worker
+              // republishes its aggregate on reconnect and on the final freeze.
+              if (value.nativeCookiesChanged) this.#nativeCookieChange =
+                ['renewed', 'removed'].includes(value.nativeCookiesChanged) ? value.nativeCookiesChanged : 'changed';
               this.#authSnapshotSource = ws;
             }
             catch {
@@ -1382,8 +1379,8 @@ export class ExtensionVisualBrowser {
       const snapshot = await snapshotVisualProfile(this.#profile);
       snapshot.sessionCookies = this.#cookies.validate(this.#sessionCookies);
       phase = 'persist';
-      const changed = this.#nativeCookiesChanged || this.#initialCookies !== this.#cookieDigest();
-      const saved = await this.store.write(snapshot, { changed });
+      const transition = browserCookieTransition(this.#initialCookies, browserCookieInventory(snapshot.sessionCookies), this.#nativeCookieChange);
+      const saved = await this.store.write(snapshot, { transition });
       this.#saved = saved?.hasStoredSession ?? true;
       // Only disposal of this exact stopped, already persisted private profile
       // may retry. Windows can release Chromium/AV file handles just after the

@@ -3265,6 +3265,31 @@ test('bootstrap reports only a closed policy failure before accepting input', as
   assert.equal(JSON.stringify(sent).includes('PRIVATE'), false);
 });
 
+test('persistent cookie events distinguish a renewal from an anonymous visit without disclosing cookie data', async () => {
+  const cookie = { name: 'PRIVATE_NAME', value: 'PRIVATE_VALUE', domain: 'example.test',
+    path: '/', session: false, storeId: '0' };
+  const overwrite = { cookie, removed: true, cause: 'overwrite' };
+  const inserted = { cookie, removed: false, cause: 'explicit' };
+  const cleared = { cookie, removed: true, cause: 'expired_overwrite' };
+  const guest = { ...inserted, cookie: { ...cookie, name: 'PRIVATE_GUEST' } };
+  for (const [events, expected] of [
+    [[overwrite, inserted], 'renewed'], [[cleared], 'removed'],
+    [[cleared, guest], 'changed'], [[overwrite, guest], 'changed'], [[overwrite], 'changed'],
+    [[{ ...cleared, cause: 'expired' }], 'changed'],
+    [[{ ...cleared, cookie: { ...cookie, domain: 'unrelated.test' } }], undefined],
+  ]) {
+    let changed;
+    const worker = await dialogWorker({ cookieApi: {
+      onChanged: { addListener(listener) { changed = listener; } }, async getAll() { return []; },
+    } });
+    for (const event of events) changed(event);
+    await worker.dispatch('snapshot-session-auth');
+    const receipt = worker.sent.filter(message => message.kind === 'session_auth').at(-1);
+    assert.equal(receipt.nativeCookiesChanged, expected);
+    assert.doesNotMatch(JSON.stringify(worker.sent), /PRIVATE_(NAME|VALUE|GUEST)/);
+  }
+});
+
 test('only an exact native persistent identity supersedes an older session cookie on restore', async () => {
   const saved = { name: 'login', value: 'SYNTHETIC_OLD', domain: 'example.test', path: '/',
     hostOnly: true, httpOnly: true, secure: true, sameSite: 'strict' };

@@ -31,6 +31,7 @@ import {
   createBackgroundPersistentPage,
   withPersistentBrowserSession,
   browserExecutionOwner, browserExecutionDirectory, browserSnapshotRevision,
+  browserCookieInventory, browserCookieTransition,
   withBrowserAccountState, saveBrowserAccountSnapshot,
   prepareParallelBrowserProfile, acquireBrowserProfileTurn,
   withSharedAccountService, skillResourcePolicy,
@@ -94,6 +95,25 @@ test('a provider reconciles only independently fenced metadata while preserving 
   assert.equal(current, 'synthetic-newer-state-and-refusal');
 });
 
+test('private cookie comparison distinguishes renewal, deletion and replacement by a guest jar', () => {
+  const base = { domain: 'account.test', path: '/', name: 'fixture', value: 'original' };
+  const other = { ...base, name: 'other' };
+  const initial = browserCookieInventory([base, other]);
+  const compare = (cookies, native) => browserCookieTransition(initial, browserCookieInventory(cookies), native);
+  assert.equal(compare([other, base]), undefined);
+  assert.equal(compare([other, { ...base, value: 'updated' }]), 'renewed');
+  assert.equal(compare([other]), 'removed');
+  assert.equal(compare([other], 'renewed'), 'changed');
+  assert.equal(compare([other, base], 'removed'), 'removed');
+  assert.equal(compare([other, base, { ...base, name: 'guest' }]), 'changed');
+  for (const replacement of [{ name: 'guest' }, { path: '/another' }, { domain: 'another.test' },
+    { partitionKey: 'https://another.test' }, { partitionKey: { topLevelSite: 'https://another.test' } }]) {
+    assert.equal(compare([other, { ...base, ...replacement }]), 'changed');
+  }
+  assert.equal(compare([{ ...base, value: 'updated' }]), 'changed', 'a removal and a renewal are not a pure revocation');
+  assert.equal(browserCookieTransition(initial, undefined), undefined, 'native Quit has no last observation');
+});
+
 test('persistent browser forks resume the shared login while retaining a conflicting snapshot privately', async t => {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'trelio-profile-forks-')));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -103,7 +123,7 @@ test('persistent browser forks resume the shared login while retaining a conflic
   fs.writeFileSync(path.join(profileDirectory, 'Default', 'History'), 'synthetic-history');
   const env = id => ({ ...bindingEnvironment(), TRELIO_SKILL_RUNTIME_SESSION_ID: id });
   const [a, b] = await Promise.all([
-    prepareParallelBrowserProfile({ profileDirectory, lockPath, environment: env('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa') }),
+    prepareParallelBrowserProfile({ profileDirectory, lockPath, environment: env('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'), command: 'login' }),
     prepareParallelBrowserProfile({ profileDirectory, lockPath, environment: env('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb') }),
   ]);
   t.after(() => Promise.all([a, b].map(fork => fs.rmSync(fork.profileDirectory, { recursive: true, force: true }))));
@@ -129,6 +149,60 @@ test('persistent browser forks resume the shared login while retaining a conflic
   await a.initialize();
   assert.equal(fs.readFileSync(state(a), 'utf8'), 'synthetic-logout', 'a returning chat can advance the shared head, including logout');
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(path.dirname(b.lockPath), 'snapshot.json'))), retained);
+});
+
+test('a guest fork cannot publish ahead of a working persistent browser or overwrite it on late close', async t => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'trelio-profile-visitor-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const profileDirectory = path.join(root, 'profile'), lockPath = path.join(root, 'browser.lock');
+  const state = fork => path.join(fork.profileDirectory, 'Default', 'LocalStorage', 'state');
+  const start = async (id, command) => {
+    const environment = { ...bindingEnvironment(), TRELIO_SKILL_RUNTIME_SESSION_ID: id };
+    const fork = await prepareParallelBrowserProfile({ profileDirectory, lockPath, environment, command });
+    t.after(() => fs.rmSync(fork.profileDirectory, { recursive: true, force: true }));
+    await fork.initialize();
+    return fork;
+  };
+  const first = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', second = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const login = await start(first, 'login');
+  fs.mkdirSync(path.dirname(state(login)), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(state(login), 'initial');
+  await login.publish();
+  for (const visitorFirst of [true, false]) {
+    const working = await start(first), visitor = await start(second);
+    const updated = visitorFirst ? 'first-refresh' : 'second-refresh';
+    fs.writeFileSync(state(working), updated);
+    fs.writeFileSync(state(visitor), 'guest');
+    if (visitorFirst) await visitor.publish(true);
+    await working.publish(true);
+    if (!visitorFirst) await visitor.publish(true);
+    const next = await start(second);
+    assert.equal(fs.readFileSync(state(next), 'utf8'), updated);
+    await next.publish();
+  }
+  // A site can rotate the same cookie in the second chat and immediately
+  // invalidate its old value. A passive first chat must not lose that update
+  // in either shutdown order, including when it closes after the refresh.
+  for (const refreshFirst of [true, false]) {
+    const passive = await start(first), refreshing = await start(second);
+    const updated = refreshFirst ? 'early-rotation' : 'late-rotation';
+    fs.writeFileSync(state(refreshing), updated);
+    if (refreshFirst) await refreshing.publish('renewed');
+    await passive.publish();
+    if (!refreshFirst) await refreshing.publish('renewed');
+    const next = await start(first);
+    assert.equal(fs.readFileSync(state(next), 'utf8'), updated);
+    await next.publish();
+  }
+  // The signed logout command owns a deliberate change even for a service
+  // whose entire authorization lives in IndexedDB and emits no cookie event.
+  const reader = await start(first), logout = await start(second, 'logout');
+  fs.writeFileSync(state(logout), 'signed-out');
+  await logout.publish();
+  await reader.publish(true);
+  const next = await start(first);
+  assert.equal(fs.readFileSync(state(next), 'utf8'), 'signed-out');
+  await next.publish();
 });
 
 test('a large published messenger profile opens in a fresh browser session', async t => {
@@ -337,6 +411,66 @@ test("profile turn orders foreground clients and withdraws a cancelled or expire
   await independent();
   await first();
   await (await pending)();
+});
+
+// The native core jobs select "native browser login survives" on every OS.
+test('native browser login survives a guest redirect in parallel headless persistent chats', {
+  skip: process.env.TRELIO_VISUAL_NATIVE_TEST !== '1', timeout: 180_000,
+}, async () => {
+  const { ensureVisualChromium, loadVisualDependencies } = await import('../host-runtime/scripts/trelio-visual-bootstrap.mjs');
+  const chromeExecutable = await ensureVisualChromium(await loadVisualDependencies());
+  if (!inspectBrowserRuntime().runtimeReady) await bootstrapPlaywright();
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'trelio-persistent-guest-')));
+  // Use one fixture deadline for all five launches, leaving the browser
+  // exit budget before the test runner's timeout. A normal user lease would
+  // outlive the test and could race cleanup on a stalled native startup.
+  const binding = bindingEnvironment({ leaseMs: 150_000 });
+  const original = new Map([...Object.keys(binding), 'TRELIO_SKILL_RUNTIME_SESSION_ID']
+    .map(key => [key, process.env[key]]));
+  const server = createServer((request, response) => {
+    if (request.url === '/start') response.setHeader('Set-Cookie', 'test=initial; HttpOnly; Path=/');
+    if (request.url === '/refresh') response.setHeader('Set-Cookie', 'test=renewed; HttpOnly; Path=/');
+    if (request.url === '/visitor') response.setHeader('Set-Cookie', [
+      'test=; Max-Age=0; Path=/', 'anon=guest; HttpOnly; Path=/',
+    ]);
+    const cookies = request.headers.cookie ?? '';
+    response.end(cookies.includes('test=renewed') ? 'renewed' : cookies.includes('test=initial') ? 'initial' : 'guest');
+  });
+  try {
+    await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
+    const origin = 'http://127.0.0.1:' + server.address().port;
+    const run = (owner, command, callback) => {
+      Object.assign(process.env, binding, { TRELIO_SKILL_RUNTIME_SESSION_ID: owner });
+      return withPersistentBrowserSession({ command, chromeExecutable, headed: false,
+        profileDirectory: path.join(root, 'profile'), downloadsDirectory: path.join(root, 'downloads'),
+        lockPath: path.join(root, 'locks', 'browser.lock'),
+      }, page => callback(async route => (await page.goto(origin + route)).text()));
+    };
+    const a = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', b = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    await run(a, 'login', visit => visit('/start'));
+    await run(a, 'read', async working => {
+      assert.equal(await working('/refresh'), 'initial');
+      await run(b, 'read', async visitor => {
+        assert.equal(await visitor('/visitor'), 'initial');
+        assert.equal(await visitor('/'), 'guest');
+      });
+      // A new launch sees the last published state, never another context's
+      // live cookies. The final check requires the actual stopped renewal.
+      assert.equal(await run(b, 'read', visit => visit('/')), 'initial');
+      assert.equal(await working('/'), 'renewed');
+    });
+    assert.equal(await run(b, 'read', visit => visit('/')), 'renewed');
+  } finally {
+    // Keep cleanup on the awaited browser chain. A test timeout can invoke
+    // an after-hook while a native process is still using these files.
+    for (const [key, value] of original) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+  }
 });
 
 test("native browser login survives window close and Quit, and existing chats reuse it", {

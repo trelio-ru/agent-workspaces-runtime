@@ -337,7 +337,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
   let bootstrapState = 'pending', bootstrapStage = 'policy', stopping = false;
   let authReady, authStarted = false, authRestored = false, authChanges, authFrozen = false, authTimer;
   const authJar = new Map();
-  let nativeCookiesChanged = false;
+  let nativeCookiesChanged, pendingOverwrite;
   const ownedWindows = new Set(), windowChanges = [];
   let windowInventoryReady = false;
   const attached = new Set();
@@ -484,7 +484,14 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
   const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
   const activeStartup = () => { if (stopping || Date.now() >= config.deadlineAt) throw Error('lease_expired'); };
   const privateAuthSnapshot = () => cookieState.validate([...authJar.values()]);
-  const publishAuth = () => { clearTimeout(authTimer); authTimer = undefined; send({ kind: 'session_auth', cookies: privateAuthSnapshot(), ...(nativeCookiesChanged && { nativeCookiesChanged }) }); };
+  const publishAuth = () => {
+    clearTimeout(authTimer);
+    authTimer = undefined;
+    // An incomplete overwrite pair is ambiguous on shutdown. Never report
+    // its first half as an explicit deletion of the previously saved login.
+    const change = pendingOverwrite ? 'changed' : nativeCookiesChanged;
+    send({ kind: 'session_auth', cookies: privateAuthSnapshot(), ...(change && { nativeCookiesChanged: change }) });
+  };
   const authFailure = () => { clearTimeout(authTimer); send({ kind: 'auth_state_failed' }); };
   const applyAuthChange = change => { const id = cookieState.key(change.cookie); if (change.removed) authJar.delete(id); else authJar.set(id, change.cookie); };
   async function allSessionCookies(restoreOverlay) {
@@ -528,12 +535,31 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
   chrome.cookies.onChanged.addListener(change => {
     if (!authRestored || authFrozen) return;
     try {
-      // Persistent cookies stay in Chromium's native store. Forward just
-      // the first scoped change after restore, including deletion. This bit
-      // is private to the host and survives the final session-cookie flush.
-      if (change.cookie.session === false && !nativeCookiesChanged && cookieState.inScope(change.cookie)) {
-        nativeCookiesChanged = true;
-        publishAuth();
+      // Chromium sends an overwrite as a removal followed by an insertion
+      // for the same identity. An isolated insertion on a sign-in redirect
+      // is different. Keep at most one pending identity inside the worker,
+      // never send persistent names/values or read a broader cookie scope.
+      if (change.cookie.session === false && cookieState.inScope(change.cookie)) {
+        if (nativeCookiesChanged === 'changed') return;
+        const id = cookieState.key(change.cookie);
+        if (!pendingOverwrite && change.removed && change.cause === 'overwrite') {
+          pendingOverwrite = id;
+          return;
+        }
+        let next = 'changed';
+        if (pendingOverwrite) {
+          if (!change.removed && pendingOverwrite === id) next = 'renewed';
+          pendingOverwrite = undefined;
+        } else if (change.removed && ['explicit', 'expired_overwrite'].includes(change.cause)) {
+          next = 'removed';
+        }
+        // Mixed changes include an expired session followed by new guest
+        // cookies. Once ambiguous they stay so for the rest of this launch.
+        if (nativeCookiesChanged && nativeCookiesChanged !== next) next = 'changed';
+        if (nativeCookiesChanged !== next) {
+          nativeCookiesChanged = next;
+          publishAuth();
+        }
         return;
       }
       const cookie = cookieState.fromChrome(change.cookie); if (!cookie) return;

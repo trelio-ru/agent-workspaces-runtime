@@ -1714,9 +1714,19 @@ for (const observationMode of ['text', 'image']) test('parallel account restores
     const route = request.url;
     // Cover both the session overlay and persistent native Cookie DB.
     const expiry = observationMode === 'image' ? '; Max-Age=3600' : '';
-    if (['/login', '/refresh', '/document', '/logout', '/check'].includes(route)) {
+    if (['/login', '/refresh', '/document', '/logout', '/check', '/visitor', '/signed-out'].includes(route)) {
       const current = request.headers.cookie || '';
       visits.push([route, current.includes('fixture=refreshed') ? 'refreshed' : current.includes('fixture=initial') ? 'initial' : 'empty']);
+      if (route === '/visitor') {
+        // A second browser is refused. The sign-in redirect drops its local
+        // copy of the login and issues an anonymous cookie. A simple
+        // "cookies changed" bit would give this visit the account revision.
+        response.writeHead(302, { Location: '/signed-out', 'Set-Cookie': [
+          'fixture=; Max-Age=0; Path=/', 'visitor=anonymous; HttpOnly; Path=/' + expiry,
+        ] });
+        response.end();
+        return;
+      }
       if (route === '/login') response.setHeader('Set-Cookie', 'fixture=initial; HttpOnly; Path=/' + expiry);
       if (route === '/refresh') response.setHeader('Set-Cookie', 'fixture=refreshed; HttpOnly; Path=/' + expiry);
       if (route === '/logout') response.setHeader('Set-Cookie', 'fixture=; Max-Age=0; Path=/');
@@ -1759,13 +1769,20 @@ for (const observationMode of ['text', 'image']) test('parallel account restores
     assert.equal((await call(0, 'ready')).state, 'saved_unverified');
     const reader = await settle(0, 'navigate', '/document');
     assert.equal(reader.state, 'ready', reader.reason);
+    const visitor = await settle(1, 'navigate', '/visitor');
+    assert.equal(visitor.state, 'ready', visitor.reason);
+    assert.notEqual(visitor.sessionId, reader.sessionId);
+    assert.equal((await call(1, 'close')).state, 'closed');
+    // Reopen the losing chat while the working one is still live. It must
+    // use the account head, never its privately retained signed-out state.
     const refresh = await settle(1, 'navigate', '/refresh');
     assert.equal(refresh.state, 'ready', refresh.reason);
     assert.notEqual(refresh.sessionId, reader.sessionId);
-    // Passive close first. Chromium housekeeping must not prevent the
-    // changed sibling from publishing its refresh for a third chat.
-    assert.equal((await call(0, 'close')).state, 'closed');
-    assert.equal((await call(1, 'close')).state, 'closed');
+    // Exercise both close orders. The refreshed cookie must win over
+    // housekeeping from a passive reader even when the refresh closes first.
+    for (const index of observationMode === 'text' ? [0, 1] : [1, 0]) {
+      assert.equal((await call(index, 'close')).state, 'closed');
+    }
     const third = await settle(2, 'navigate', '/check');
     assert.equal(third.state, 'ready', third.reason);
     // Changed close first. The live reader retains its own context and
@@ -1776,7 +1793,8 @@ for (const observationMode of ['text', 'image']) test('parallel account restores
     assert.equal((await call(2, 'close')).state, 'closed');
     assert.equal((await settle(0, 'navigate', '/check')).state, 'ready');
     assert.deepEqual(visits, [['/login', 'empty'], ['/document', 'empty'],
-      ['/document', 'initial'], ['/refresh', 'initial'], ['/check', 'refreshed'],
+      ['/document', 'initial'], ['/visitor', 'initial'], ['/signed-out', 'empty'],
+      ['/refresh', 'initial'], ['/check', 'refreshed'],
       ['/logout', 'refreshed'], ['/document', 'refreshed'], ['/check', 'empty']]);
   } finally {
     await listener.stop();

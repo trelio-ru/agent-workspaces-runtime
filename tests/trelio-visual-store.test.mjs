@@ -141,7 +141,9 @@ test('AEAD snapshot survives a new instance; missing key/corruption never replac
   } finally { await fs.rm(directory, { recursive: true, force: true }); }
 });
 
-test('profile publication prefers sign-in, retires abandoned launches and never rebases a second sign-in', async t => {
+// Each account has its own synthetic key. Reopening an owner creates a new
+// store just like a fresh worker, without reusing the previous in-memory CAS.
+async function parallelVisualAccount(t) {
   const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'trelio-visual-publication-')));
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
   let key = null;
@@ -150,11 +152,16 @@ test('profile publication prefers sign-in, retires abandoned launches and never 
     async setSecret(bytes) { key = [...bytes]; }
   }
   const scope = visualStorageScope({ origin: 'https://example.test', skillId: 'fixture-browser', accountId: randomUUID() });
-  const [a, b, reader] = ['a', 'b', 'c'].map(owner => {
+  return owner => {
     const store = new ProtectedVisualStore({ directory, scope, executionOwner: owner.repeat(64), AsyncEntry: Entry });
     t.after(() => store.close());
     return store;
-  });
+  };
+}
+
+test('profile publication prefers sign-in, retires abandoned launches and never rebases a second sign-in', async t => {
+  const open = await parallelVisualAccount(t);
+  const a = open('a'), b = open('b'), reader = open('c');
   const launch = { deadlineAt: Date.now() + 60_000 };
   const journal = path.join(a.directory, 'state-control', 'profile-writers.json');
   await a.read(launch);
@@ -190,6 +197,83 @@ test('profile publication prefers sign-in, retires abandoned launches and never 
   assert.equal((await reader.read()).state, 'renewed');
   await assert.rejects(fs.stat(journal), { code: 'ENOENT' });
 });
+
+test('explicit login in a second browser takes priority over the first rotating its cookies', async t => {
+  const open = await parallelVisualAccount(t);
+  const a = open('a'), b = open('b'), reader = open('c');
+  const launch = { deadlineAt: Date.now() + 60_000 };
+  await a.read({ ...launch, login: true });
+  await a.write({ state: 'initial' });
+  await a.read(launch);
+  await b.read(launch);
+  await b.beginLogin();
+  await a.write({ state: 'background' }, { transition: 'renewed' });
+  assert.equal((await reader.read()).state, 'initial');
+  await b.write({ state: 'new-login' }, { transition: 'changed' });
+  assert.equal((await reader.read()).state, 'new-login');
+});
+
+test('a guest cannot take over while the original browser is saving at the lease deadline', async t => {
+  const open = await parallelVisualAccount(t);
+  const a = open('a'), b = open('b'), reader = open('c');
+  const journal = path.join(a.directory, 'state-control', 'profile-writers.json');
+  await a.read({ deadlineAt: Date.now() + 60_000, login: true });
+  await a.write({ state: 'initial' });
+  // The account lock is released between native shutdown and save. A guest
+  // can finish in that interval, after the working browser's lease ended.
+  // Reaping the expired launch must not promote the guest. A new unrelated
+  // launch after both close is once again free to persist ordinary changes.
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const lease = 30 * 60_000;
+  await a.read({ deadlineAt: now + lease });
+  now += 20 * 60_000;
+  await b.read({ deadlineAt: now + lease });
+  now += 10 * 60_000;
+  await b.write({ state: 'guest' }, { transition: 'changed' });
+  assert.equal((await reader.read()).state, 'initial');
+  await a.write({ state: 'working' }, { transition: 'changed' });
+  assert.equal((await reader.read()).state, 'working');
+  await b.read({ deadlineAt: now + lease });
+  await b.write({ state: 'new-launch' });
+  assert.equal((await reader.read()).state, 'new-launch');
+  await assert.rejects(fs.stat(journal), { code: 'ENOENT' });
+});
+
+// A second chat can be redirected to sign-in and receive an entirely new
+// cookie jar. It did not sign in. Simulate the host's two ordinary reads,
+// including a fresh instance for the same owner after its worker exits.
+for (const closeFirst of ['visitor', 'working']) {
+  for (const rotated of [false, true]) {
+    test(`parallel visual profile keeps the working login (first close: ${closeFirst}, refresh: ${rotated})`, async t => {
+      const open = await parallelVisualAccount(t);
+      const launch = { deadlineAt: Date.now() + 60_000 };
+      const working = open('a'), visitor = open('b');
+      await working.read({ ...launch, login: true });
+      await working.write({ state: 'initial' });
+      assert.equal((await working.read(launch)).state, 'initial');
+      assert.equal((await visitor.read(launch)).state, 'initial');
+      const expected = rotated ? 'updated' : 'initial';
+      const closeWorking = () => working.write({ state: expected }, { changed: rotated });
+      const closeVisitor = () => visitor.write({ state: 'anonymous' }, { changed: true });
+      if (closeFirst === 'visitor') {
+        await closeVisitor();
+        assert.equal((await open('c').read()).state, 'initial', 'a third chat must not see an anonymous intermediate state');
+        await closeWorking();
+      } else {
+        await closeWorking();
+        await closeVisitor();
+      }
+      for (const owner of ['a', 'b', 'c']) assert.equal((await open(owner).read()).state, expected);
+      const retained = path.join(working.directory, 'sessions', 'b'.repeat(64), 'state.enc');
+      assert.doesNotMatch(await fs.readFile(retained, 'utf8'), /anonymous/);
+      const privateCopy = open('d');
+      privateCopy.file = retained;
+      assert.equal((await privateCopy.read()).state, 'anonymous');
+      await assert.rejects(fs.stat(path.join(working.directory, 'state-control', 'profile-writers.json')), { code: 'ENOENT' });
+    });
+  }
+}
 
 test('parallel visual sessions share one key, retain conflicting encrypted state and fence stale credentials', async t => {
   const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'trelio-visual-parallel-store-')));

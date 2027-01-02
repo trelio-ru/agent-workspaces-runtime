@@ -350,7 +350,7 @@ export class ProtectedVisualStore {
     return format === FORMAT ? read.catch(profileJsonError) : read;
   }
 
-  async #writeRecord(file, format, value, changed) {
+  async #writeRecord(file, format, value, change) {
     return withBrowserAccountState(this.directory, async () => {
       await this.#init();
       // A damaged/missing OS key must never be replaced merely because a caller
@@ -370,7 +370,7 @@ export class ProtectedVisualStore {
         // passive close nor a background refresh during an explicit sign-in
         // should consume the shared revision ahead of the other chat.
         const signingIn = format === FORMAT && this.#publication.signingIn;
-        const publish = format !== FORMAT || await this.#publication.finish(changed);
+        const publish = format !== FORMAT || await this.#publication.finish(change);
         if (!publish || (this.#revisions.get(file) ?? null) !== revision) {
           // Browser state is an opaque archive: merging it could resurrect an
           // explicit logout or corrupt IndexedDB. Retain this stopped session's
@@ -393,7 +393,11 @@ export class ProtectedVisualStore {
     });
   }
 
-  write(value, { changed = false } = {}) { return this.#writeRecord(this.file, FORMAT, value, changed); }
+  // Legacy callers know only that the profile changed. This never counts
+  // as a renewal or a revocation of the inherited cookies.
+  write(value, { changed = false, transition } = {}) {
+    return this.#writeRecord(this.file, FORMAT, value, transition ?? changed);
+  }
   writeCredentials(value) { return this.#writeRecord(this.credentialsFile, CREDENTIAL_FORMAT, value); }
   async forgetCredentials() {
     return withBrowserAccountState(this.directory, async () => {

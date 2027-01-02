@@ -381,9 +381,11 @@ export async function acquireBrowserProfileTurn(directory, { deadlineAt, signal,
  *
  * The account mutex protects only the book-keeping and the existing snapshot
  * CAS. This is not a launch lock. No browser, form, token, or website request
- * passes between owners. The last passive owner may publish if no change was
- * observed. Two independent auth changes still require the original revision:
- * never merge native stores or rebase a stale logout/login over a newer one.
+ * passes between owners. Ordinary writers of the SAME revision are ordered
+ * at mount, not by native shutdown speed. A second visit can land on a login
+ * page and receive fresh cookies while the original is still doing work.
+ * Neither that change nor closing last entitles it to replace the account.
+ * Both stores still compare the exact original revision before publication.
  *
  * Call join/finish under withBrowserAccountState together with mount/save.
  * A random launch id distinguishes overlapping clients even within one PID.
@@ -391,11 +393,14 @@ export async function acquireBrowserProfileTurn(directory, { deadlineAt, signal,
 export function browserProfilePublication(directory) {
   const file = path.join(directory, 'state-control', 'profile-writers.json');
   let own;
-  async function peers() {
+  async function liveWriters() {
     const { readPrivateJsonFile } = await import('./trelio-workspace.mjs');
     const { writers = [] } = await readPrivateJsonFile(file);
     return writers.filter(writer => {
-      if (writer.id === own?.id || writer.deadlineAt <= Date.now()) return false;
+      // An expiring worker can be completing its own graceful save. Keep its
+      // position for this transaction only. Other processes still reap it.
+      if (writer.id === own?.id) return true;
+      if (writer.deadlineAt <= Date.now()) return false;
       if (writer.pid !== process.pid) {
         try { process.kill(writer.pid, 0); }
         catch (error) { if (error.code === 'ESRCH') return false; throw error; }
@@ -408,19 +413,41 @@ export function browserProfilePublication(directory) {
     const { writePrivateJsonFile } = await import('./trelio-workspace.mjs');
     await writePrivateJsonFile(file, { writers });
   }
-  async function finish(changed = false) {
+  // The order is fixed by join() under the account mutex. Never sort by
+  // wall-clock time: simultaneous starts and clock corrections are normal.
+  function mayPublish(same, change) {
+    if (own.login) return true;
+    if (same.some(writer => writer.login)) return false;
+    // A pure revocation or rotation must fence an older passive reader in
+    // either close order. The site can invalidate the previous value at
+    // once. Adding a new key or mixing transitions loses this exception.
+    if (change === 'removed' || change === 'renewed') return true;
+    // A peer may have reaped our entry during graceful browser shutdown.
+    // The original launch still knows its position and must pass the same
+    // revision check. A newly mounted writer keeps its own position.
+    const first = same[0] ?? own;
+    if (first.id !== own.id || first.secondary) return false;
+    // An uncontested browser can still publish an IndexedDB-only change
+    // with no observable cookie delta.
+    return Boolean(change) || same.length <= 1;
+  }
+  async function finish(change) {
     if (!own) return true;
-    const others = await peers();
-    const competing = others.filter(writer => writer.revision === own.revision);
-    const publish = own.login || !competing.length || (changed && !competing.some(writer => writer.login));
-    await persist(others);
+    const writers = await liveWriters();
+    const same = writers.filter(writer => writer.revision === own.revision);
+    const publish = mayPublish(same, change);
+    await persist(writers.filter(writer => writer.id !== own.id));
     own = undefined;
     return publish;
   }
   return {
     async join(revision, deadlineAt, login) {
-      const others = await peers();
-      own = { id: randomUUID(), pid: process.pid, revision, deadlineAt, login };
+      const others = (await liveWriters()).filter(writer => writer.id !== own?.id);
+      // Record overlap at mount. The original may close passively or hit
+      // its deadline before this browser stops. Neither event can turn an
+      // already running guest into an independent visit.
+      const secondary = others.some(writer => writer.revision === revision);
+      own = { id: randomUUID(), pid: process.pid, revision, deadlineAt, login, secondary };
       await persist([...others, own]);
     },
     // An ordinary visit can turn into an explicit sign-in on the same page.
@@ -429,18 +456,61 @@ export function browserProfilePublication(directory) {
       if (!own || own.login) return;
       await withBrowserAccountState(directory, async () => {
         if (!own) return;
+        const writers = await liveWriters();
         own.login = true;
-        await persist([...await peers(), own]);
+        await persist(writers.map(writer => writer.id === own.id ? { ...writer, login: true } : writer));
       });
     },
     get signingIn() { return own?.login === true; },
     finish,
     async cancel() {
-      if (own) await withBrowserAccountState(directory, () => finish());
+      if (own) await withBrowserAccountState(directory, async () => {
+        if (!own) return;
+        const writers = await liveWriters();
+        // A failed launch is not a completed visit. Pass its original
+        // position to the next browser of the same revision, if any.
+        const [first, next] = writers.filter(writer => writer.revision === own.revision);
+        if (first?.id === own.id && !first.secondary && next) next.secondary = false;
+        await persist(writers.filter(writer => writer.id !== own.id));
+        own = undefined;
+      });
     },
     // Only account removal with all owners excluded may retire all markers.
     remove: () => fsp.rm(file, { force: true }),
   };
+}
+
+// Compare only two private observations of the SAME browser. A count or a
+// changed digest cannot distinguish a rotated cookie from a new anonymous jar.
+// The key includes the partition: a new embedded login at the same domain and
+// path does not replace the first party's cookie. Neither the key nor its
+// fingerprint belongs in the cross-process writer journal.
+export function browserCookieInventory(cookies) {
+  return new Map(cookies.map(cookie => {
+    const partition = cookie.partitionKey;
+    const identity = [cookie.domain.toLowerCase(), cookie.path, cookie.name,
+      typeof partition === 'string' ? partition : partition?.topLevelSite ?? null,
+      partition?.hasCrossSiteAncestor ?? cookie.hasCrossSiteAncestor ?? null];
+    return [browserSnapshotRevision(JSON.stringify(identity)), browserSnapshotRevision(JSON.stringify(cookie))];
+  }));
+}
+
+// The extension keeps persistent cookies in Chromium. Its private change
+// summary can qualify this update only if the session overlay agrees. Mixed
+// transitions, in particular dropping the old set and adding guest cookies,
+// have no special rights. No cookie observation is proof of authentication.
+export function browserCookieTransition(initial, final, nativeChange) {
+  let change = nativeChange;
+  if (!initial || !final) return change;
+  for (const [key, digest] of final) {
+    if (!initial.has(key)) return 'changed';
+    if (initial.get(key) !== digest) {
+      if (change && change !== 'renewed') return 'changed';
+      change = 'renewed';
+    }
+  }
+  if (initial.size !== final.size) return change && change !== 'removed' ? 'changed' : 'removed';
+  return change;
 }
 
 /** Persistent messenger profiles contain native IndexedDB CryptoKeys, so a
@@ -541,7 +611,7 @@ export async function prepareParallelBrowserProfile({ profileDirectory, lockPath
     lockPath: path.join(own, 'browser.lock'),
     initialize,
     cancel: publication.cancel,
-    publish: async (changed = false) => {
+    publish: async (change = false) => {
       // Caller must have joined BrowserContext.close/native process shutdown.
       // Capture stays outside the account metadata mutex; only this chat can
       // hold its own profile lock.
@@ -550,7 +620,7 @@ export async function prepareParallelBrowserProfile({ profileDirectory, lockPath
         const expected = await readPrivateJsonFile(base, { maximumBytes: 1024 });
         const current = await readHead();
         const revision = current ? browserSnapshotRevision(JSON.stringify(current)) : null;
-        const publish = await publication.finish(changed);
+        const publish = await publication.finish(change);
         const destination = publish && expected.revision === revision ? head : path.join(own, 'snapshot.json');
         await writePrivateJsonFile(destination, candidate, recordBounds).catch(profileJsonError);
       });
@@ -1478,8 +1548,7 @@ export const withPersistentBrowserSession = async ({
     // A native Quit can disconnect Playwright before the second observation.
     const cookieState = async () => {
       try {
-        const cookies = await context.cookies();
-        return browserSnapshotRevision(JSON.stringify(cookies.map(cookie => JSON.stringify(cookie)).sort()));
+        return browserCookieInventory(await context.cookies());
       } catch { return undefined; }
     };
     let browserPid, initialCookies;
@@ -1502,7 +1571,9 @@ export const withPersistentBrowserSession = async ({
       process.removeListener("SIGINT", close);
       if (!closed) await context.close();
       else if (browserPid !== undefined) await waitForPersistentBrowserExit(browserPid);
-      if (browserPid !== undefined) await execution.publish(Boolean(finalCookies && finalCookies !== initialCookies));
+      if (browserPid !== undefined) {
+        await execution.publish(browserCookieTransition(initialCookies, finalCookies));
+      }
     }
   });
   try { return await run(); }
